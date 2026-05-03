@@ -1,0 +1,345 @@
+import React, { useState } from 'react';
+import {
+  Modal,
+  View,
+  Text,
+  TextInput,
+  TouchableOpacity,
+  StyleSheet,
+  KeyboardAvoidingView,
+  Platform,
+  Pressable,
+  ScrollView,
+} from 'react-native';
+import { colors } from '../theme/colors';
+import { HAZARD_EXPIRY_HOURS } from '../utils/reportExpiry';
+
+export interface DropReportData {
+  hazardKey: string;
+  emoji: string;
+  label: string;
+  note: string;
+}
+
+interface DropReportModalProps {
+  visible: boolean;
+  spotName?: string;
+  onClose: () => void;
+  onSubmit: (data: DropReportData) => void;
+}
+
+interface HazardPickerItem {
+  key: string;
+  emoji: string;
+  label: string;
+}
+
+const HAZARD_PICKER: HazardPickerItem[] = [
+  { key: 'shark',        emoji: '🦈', label: 'Shark' },
+  { key: 'rip_current',  emoji: '🌀', label: 'Rip Current' },
+  { key: 'jellyfish',    emoji: '🪼', label: 'Jellyfish' },
+  { key: 'water_quality',emoji: '🦠', label: 'Water Quality' },
+  { key: 'beach_closed', emoji: '🚫', label: 'Closed' },
+  { key: 'beach_patrol', emoji: '⚠️', label: 'Patrol' },
+  { key: 'choppy',       emoji: '🌬️', label: 'Choppy' },
+  { key: 'fire_risk',    emoji: '🔥', label: 'Fire Risk' },
+  { key: 'deer_ticks',   emoji: '🦌', label: 'Deer Ticks' },
+  { key: 'snake',        emoji: '🐍', label: 'Snake' },
+  { key: 'wet_trail',    emoji: '🌧️', label: 'Wet Trail' },
+  { key: 'icy_path',     emoji: '🧊', label: 'Icy Path' },
+  { key: 'lightning',    emoji: '⚡', label: 'Lightning' },
+  { key: 'crowded',      emoji: '👥', label: 'Crowded' },
+  { key: 'parking_full', emoji: '🅿️', label: 'Parking Full' },
+  { key: 'general',      emoji: '📍', label: 'General Note' },
+];
+
+export default function DropReportModal({
+  visible,
+  spotName,
+  onClose,
+  onSubmit,
+}: DropReportModalProps) {
+  const [selected, setSelected] = useState<HazardPickerItem | null>(null);
+  const [note, setNote] = useState('');
+  const [submitted, setSubmitted] = useState(false);
+
+  function handleClose() {
+    setSelected(null);
+    setNote('');
+    setSubmitted(false);
+    onClose();
+  }
+
+  function handleSubmit() {
+    if (!selected) return;
+    onSubmit({ hazardKey: selected.key, emoji: selected.emoji, label: selected.label, note: note.trim() });
+    setSubmitted(true);
+    setTimeout(() => {
+      setSelected(null);
+      setNote('');
+      setSubmitted(false);
+      onClose();
+    }, 2800);
+  }
+
+  const expiryHours = selected ? (HAZARD_EXPIRY_HOURS[selected.key] ?? 4) : null;
+
+  return (
+    <Modal visible={visible} transparent animationType="slide" onRequestClose={handleClose}>
+      <Pressable style={styles.overlay} onPress={submitted ? undefined : handleClose}>
+        <KeyboardAvoidingView
+          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+          style={styles.sheet}
+        >
+          <Pressable onPress={() => {}}>
+            <View style={styles.handle} />
+
+            {submitted ? (
+              <View style={styles.confirmContainer}>
+                <Text style={styles.confirmEmoji}>✅</Text>
+                <Text style={styles.confirmTitle}>
+                  Report live for {expiryHours}h
+                </Text>
+                <Text style={styles.confirmSub}>
+                  Thanks for keeping the community safe 🤙
+                </Text>
+                <View style={styles.sourcePill}>
+                  <Text style={styles.sourcePillText}>👤 Your report is live · Community sourced</Text>
+                </View>
+              </View>
+            ) : (
+              <>
+                <Text style={styles.title}>Drop a Report</Text>
+                {spotName && (
+                  <Text style={styles.spotLabel}>Reporting at: {spotName}</Text>
+                )}
+
+                <Text style={styles.sectionLabel}>Select hazard type</Text>
+                <ScrollView
+                  style={styles.gridScroll}
+                  showsVerticalScrollIndicator={false}
+                  nestedScrollEnabled
+                >
+                  <View style={styles.grid}>
+                    {HAZARD_PICKER.map((item) => {
+                      const isSelected = selected?.key === item.key;
+                      return (
+                        <TouchableOpacity
+                          key={item.key}
+                          style={[styles.gridItem, isSelected && styles.gridItemSelected]}
+                          onPress={() => setSelected(item)}
+                          activeOpacity={0.75}
+                        >
+                          <Text style={styles.gridEmoji}>{item.emoji}</Text>
+                          <Text style={[styles.gridLabel, isSelected && styles.gridLabelSelected]}>
+                            {item.label}
+                          </Text>
+                        </TouchableOpacity>
+                      );
+                    })}
+                  </View>
+                </ScrollView>
+
+                <TextInput
+                  style={styles.noteInput}
+                  placeholder="Add a note (optional)"
+                  placeholderTextColor={colors.textMuted}
+                  value={note}
+                  onChangeText={(t) => setNote(t.slice(0, 100))}
+                  maxLength={100}
+                />
+
+                {selected && (
+                  <Text style={styles.reportingLabel}>
+                    Reporting: {selected.emoji} {selected.label}
+                  </Text>
+                )}
+
+                <View style={styles.buttonRow}>
+                  <TouchableOpacity style={styles.cancelBtn} onPress={handleClose}>
+                    <Text style={styles.cancelText}>Cancel</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    style={[styles.submitBtn, !selected && styles.submitBtnDisabled]}
+                    onPress={handleSubmit}
+                    disabled={!selected}
+                  >
+                    <Text style={styles.submitText}>Drop Report</Text>
+                  </TouchableOpacity>
+                </View>
+              </>
+            )}
+          </Pressable>
+        </KeyboardAvoidingView>
+      </Pressable>
+    </Modal>
+  );
+}
+
+const styles = StyleSheet.create({
+  overlay: {
+    flex: 1,
+    backgroundColor: 'rgba(0,0,0,0.6)',
+    justifyContent: 'flex-end',
+  },
+  sheet: {
+    backgroundColor: colors.backgroundCard,
+    borderTopLeftRadius: 20,
+    borderTopRightRadius: 20,
+    padding: 20,
+    paddingBottom: 36,
+    borderTopWidth: 1,
+    borderColor: colors.border,
+    maxHeight: '90%',
+  },
+  handle: {
+    width: 40,
+    height: 4,
+    backgroundColor: colors.border,
+    borderRadius: 2,
+    alignSelf: 'center',
+    marginBottom: 16,
+  },
+  title: {
+    color: colors.text,
+    fontSize: 20,
+    fontFamily: 'Syne_700Bold',
+    marginBottom: 4,
+  },
+  spotLabel: {
+    color: colors.accent,
+    fontSize: 12,
+    fontFamily: 'DMSans_500Medium',
+    marginBottom: 16,
+  },
+  sectionLabel: {
+    color: colors.textSecondary,
+    fontSize: 12,
+    fontFamily: 'DMSans_500Medium',
+    marginBottom: 10,
+  },
+  gridScroll: {
+    maxHeight: 220,
+    marginBottom: 14,
+  },
+  grid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+  },
+  gridItem: {
+    width: '22%',
+    aspectRatio: 1,
+    backgroundColor: colors.backgroundElevated,
+    borderRadius: 10,
+    borderWidth: 1.5,
+    borderColor: colors.border,
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: 4,
+  },
+  gridItemSelected: {
+    borderColor: colors.accent,
+    backgroundColor: colors.accentMuted,
+    transform: [{ scale: 1.06 }],
+  },
+  gridEmoji: {
+    fontSize: 22,
+    marginBottom: 3,
+  },
+  gridLabel: {
+    color: colors.textMuted,
+    fontSize: 8.5,
+    fontFamily: 'DMSans_500Medium',
+    textAlign: 'center',
+  },
+  gridLabelSelected: {
+    color: colors.accentLight,
+  },
+  noteInput: {
+    backgroundColor: colors.backgroundElevated,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: colors.border,
+    color: colors.text,
+    fontFamily: 'DMSans_400Regular',
+    fontSize: 14,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    marginBottom: 10,
+  },
+  reportingLabel: {
+    color: colors.textSecondary,
+    fontSize: 12,
+    fontFamily: 'DMSans_500Medium',
+    marginBottom: 14,
+    textAlign: 'center',
+  },
+  buttonRow: {
+    flexDirection: 'row',
+    gap: 12,
+  },
+  cancelBtn: {
+    flex: 1,
+    backgroundColor: colors.backgroundElevated,
+    borderRadius: 10,
+    paddingVertical: 14,
+    alignItems: 'center',
+    borderWidth: 1,
+    borderColor: colors.border,
+  },
+  cancelText: {
+    color: colors.textSecondary,
+    fontSize: 15,
+    fontFamily: 'DMSans_500Medium',
+  },
+  submitBtn: {
+    flex: 2,
+    backgroundColor: colors.accent,
+    borderRadius: 10,
+    paddingVertical: 14,
+    alignItems: 'center',
+  },
+  submitBtnDisabled: {
+    opacity: 0.4,
+  },
+  submitText: {
+    color: '#fff',
+    fontSize: 15,
+    fontFamily: 'DMSans_700Bold',
+  },
+  confirmContainer: {
+    alignItems: 'center',
+    paddingVertical: 20,
+    gap: 10,
+  },
+  confirmEmoji: {
+    fontSize: 48,
+  },
+  confirmTitle: {
+    color: colors.text,
+    fontSize: 18,
+    fontFamily: 'Syne_700Bold',
+    textAlign: 'center',
+  },
+  confirmSub: {
+    color: colors.textSecondary,
+    fontSize: 14,
+    fontFamily: 'DMSans_400Regular',
+    textAlign: 'center',
+  },
+  sourcePill: {
+    marginTop: 8,
+    backgroundColor: colors.accentMuted,
+    borderRadius: 8,
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    borderWidth: 1,
+    borderColor: colors.accent,
+  },
+  sourcePillText: {
+    color: colors.accentLight,
+    fontSize: 12,
+    fontFamily: 'DMSans_500Medium',
+  },
+});

@@ -1,0 +1,12 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(npx tsc *)",
+      "Bash(echo \"Exit: $?\")",
+      "Bash(node *)",
+      "Bash(curl -s -o /tmp/overpass_test.json --max-time 30 -X POST -H 'Content-Type: application/x-www-form-urlencoded' --data-urlencode 'data=[out:json][timeout:25];\\(way[\"highway\"~\"path|footway|track|bridleway\"]\\(around:2000,40.9058,-73.2603\\);\\);out geom;' https://overpass-api.de/api/interpreter)",
+      "Bash(python3 -c \"import json; d=json.load\\(open\\('/tmp/overpass_test.json'\\)\\); ways=[e for e in d['elements'] if e['type']=='way']; print\\(f'Ways found: {len\\(ways\\)}'\\); [print\\(f\\\\\"  Way {w[\\\\'id\\\\']}: {len\\(w.get\\(\\\\'geometry\\\\',[]\\)\\)} pts, tags={w.get\\(\\\\'tags\\\\',{}\\)}\\\\\"\\) for w in ways[:5]]\")",
+      "Bash(python3 -c ' *)"
+    ]
+  }
+}

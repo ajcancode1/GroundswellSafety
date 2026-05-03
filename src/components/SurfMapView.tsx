@@ -1,0 +1,1102 @@
+// Mapbox token: see src/lib/config.ts — MAPBOX_TOKEN / MAPBOX_DARK_STYLE
+// Full Mapbox integration (mapbox://styles/mapbox/dark-v11) requires @rnmapbox/maps + native build.
+// The dark ocean style below approximates dark-v11 using react-native-maps custom styling.
+import React, { useRef, useState, useEffect, useMemo } from 'react';
+import {
+  View,
+  Text,
+  StyleSheet,
+  TouchableOpacity,
+  ScrollView,
+  Animated,
+  Alert,
+} from 'react-native';
+import MapView, { Marker, Polyline, Region } from 'react-native-maps';
+import * as Location from 'expo-location';
+import { SurfSpot, SurfRating, HAZARD_META } from '../data/surfSpots';
+import { UserReport } from '../data/userReports';
+import { isReportExpired } from '../utils/reportExpiry';
+import { formatTimeUntilExpiry, getTimeUntilExpiry } from '../utils/reportExpiry';
+import { colors } from '../theme/colors';
+import { useAuth } from '../context/AuthContext';
+import { getHypeCount, addHype, deleteReport } from '../lib/supabaseService';
+
+const OCEAN_MAP_STYLE = [
+  { elementType: 'geometry', stylers: [{ color: '#0d1b2a' }] },
+  { elementType: 'labels.icon', stylers: [{ visibility: 'off' }] },
+  { elementType: 'labels.text.fill', stylers: [{ color: '#7a94b0' }] },
+  { elementType: 'labels.text.stroke', stylers: [{ color: '#091522' }] },
+  { featureType: 'administrative', elementType: 'geometry', stylers: [{ color: '#1e3050' }] },
+  { featureType: 'administrative.locality', elementType: 'labels.text.fill', stylers: [{ color: '#9db4c8' }] },
+  { featureType: 'poi', stylers: [{ visibility: 'off' }] },
+  { featureType: 'road', elementType: 'geometry', stylers: [{ color: '#112038' }] },
+  { featureType: 'road', elementType: 'geometry.stroke', stylers: [{ color: '#192e4a' }] },
+  { featureType: 'road', elementType: 'labels.text.fill', stylers: [{ color: '#3d5570' }] },
+  { featureType: 'road.highway', elementType: 'geometry', stylers: [{ color: '#192e4a' }] },
+  { featureType: 'road.highway', elementType: 'labels.text.fill', stylers: [{ color: '#6a8aaa' }] },
+  { featureType: 'transit', stylers: [{ visibility: 'off' }] },
+  { featureType: 'water', elementType: 'geometry', stylers: [{ color: '#0d3870' }] },
+  { featureType: 'water', elementType: 'labels.text.fill', stylers: [{ color: '#4a7ab0' }] },
+  { featureType: 'water', elementType: 'labels.text.stroke', stylers: [{ color: '#0d3870' }] },
+  { featureType: 'landscape.natural', elementType: 'geometry', stylers: [{ color: '#0f2030' }] },
+  { featureType: 'landscape', elementType: 'geometry', stylers: [{ color: '#0f1e35' }] },
+];
+
+const RATING_COLORS: Record<SurfRating, string> = {
+  PUMPING: '#00c896',
+  FAIR: '#f0a500',
+  POOR: '#e03b2f',
+  CLOSED: '#5a6a7e',
+};
+
+const RIP_COLORS = { low: '#1a9e75', medium: '#e6a817', high: '#e03b2f' };
+
+const INITIAL_REGION: Region = {
+  latitude: 40.6200,
+  longitude: -73.5500,
+  latitudeDelta: 0.25,
+  longitudeDelta: 0.50,
+};
+
+const CLUSTER_THRESHOLD = 0.3;
+
+const SWELL_POSITIONS = [
+  { latitude: 40.44, longitude: -73.65 },
+  { latitude: 40.47, longitude: -72.82 },
+  { latitude: 40.88, longitude: -71.92 },
+];
+
+const COMPASS_ARROW: Record<string, string> = {
+  N: '↓', S: '↑', E: '←', W: '→',
+  NE: '↙', NW: '↘', SE: '↖', SW: '↗',
+  SSW: '↗', SSE: '↖', WSW: '↗', ESE: '↖', WNW: '↘', ENE: '↙',
+};
+
+const CARD_WIDTH = 158;
+const CARD_GAP = 10;
+
+function getOffsetCoordinate(
+  base: { latitude: number; longitude: number },
+  index: number,
+  total: number,
+): { latitude: number; longitude: number } {
+  if (total <= 1) return base;
+  const D = 0.002;
+  let offsets: [number, number][];
+  if (total === 2) {
+    offsets = [[0, -D], [0, D]];
+  } else if (total === 3) {
+    offsets = [[0, -D], [0, D], [D, 0]];
+  } else {
+    offsets = [
+      [D / 2, -D / 2], [D / 2, D / 2],
+      [-D / 2, -D / 2], [-D / 2, D / 2],
+    ];
+  }
+  const [latOff, lonOff] = offsets[index % offsets.length] ?? [0, 0];
+  return { latitude: base.latitude + latOff, longitude: base.longitude + lonOff };
+}
+
+type DrawerTab = 'spots' | 'hazards' | 'swell';
+
+const SOURCE_LABEL: Record<string, string> = {
+  official: '🛡️ Official',
+  community: '👤 Community',
+  confirmed: '✓ Confirmed',
+};
+
+const SOURCE_COLOR: Record<string, string> = {
+  official: '#4a9eff',
+  community: colors.textMuted,
+  confirmed: colors.accent,
+};
+
+interface Props {
+  spots: SurfSpot[];
+  userReports: UserReport[];
+  onDropReport: (spotId: string) => void;
+  onConfirmReport?: (reportId: string) => void;
+  focusSpotId?: string | null;
+  onFocusHandled?: () => void;
+}
+
+export default function SurfMapView({ spots, userReports, onDropReport, onConfirmReport, focusSpotId, onFocusHandled }: Props) {
+  const { user, sessionId } = useAuth();
+  const mapRef = useRef<MapView>(null);
+  const cardScrollRef = useRef<ScrollView>(null);
+
+  const [selectedSpot, setSelectedSpot] = useState<SurfSpot | null>(null);
+  const [drawerTab, setDrawerTab] = useState<DrawerTab>('spots');
+  const [userLocation, setUserLocation] = useState<{ latitude: number; longitude: number } | null>(null);
+
+  // Hype counts loaded from DB
+  const [hypeCounts, setHypeCounts] = useState<Record<string, number>>({});
+  // Track which spots the user has hyped this session (optimistic)
+  const [hypedSpots, setHypedSpots] = useState<Set<string>>(new Set());
+
+  const [deletedIds, setDeletedIds] = useState<Set<string>>(new Set());
+
+  // Clustering state — start clustered since initial region is zoomed out
+  const clusteredRef = useRef(INITIAL_REGION.latitudeDelta > CLUSTER_THRESHOLD);
+  const [isClustered, setIsClustered] = useState(clusteredRef.current);
+
+  const pulseScale = useRef(new Animated.Value(0.4)).current;
+  const pulseOpacity = useRef(new Animated.Value(0.7)).current;
+
+  useEffect(() => {
+    Animated.loop(
+      Animated.parallel([
+        Animated.sequence([
+          Animated.timing(pulseScale, { toValue: 1, duration: 1400, useNativeDriver: true }),
+          Animated.timing(pulseScale, { toValue: 0.4, duration: 0, useNativeDriver: true }),
+        ]),
+        Animated.sequence([
+          Animated.timing(pulseOpacity, { toValue: 0, duration: 1400, useNativeDriver: true }),
+          Animated.timing(pulseOpacity, { toValue: 0.7, duration: 0, useNativeDriver: true }),
+        ]),
+      ]),
+    ).start();
+
+    (async () => {
+      const { status } = await Location.requestForegroundPermissionsAsync();
+      if (status === 'granted') {
+        const loc = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced });
+        setUserLocation({ latitude: loc.coords.latitude, longitude: loc.coords.longitude });
+      }
+    })();
+  }, []);
+
+  // Load real hype counts for all spots on mount
+  useEffect(() => {
+    async function loadHypeCounts() {
+      const results = await Promise.all(
+        spots.map(s => getHypeCount(s.id, 'surf').then(count => ({ id: s.id, count }))),
+      );
+      const map: Record<string, number> = {};
+      results.forEach(r => { map[r.id] = r.count; });
+      setHypeCounts(map);
+    }
+    loadHypeCounts();
+  }, [spots]);
+
+  async function handleHype(spotId: string) {
+    if (hypedSpots.has(spotId)) return;
+    // Optimistic update
+    setHypedSpots(prev => new Set(prev).add(spotId));
+    setHypeCounts(prev => ({ ...prev, [spotId]: (prev[spotId] ?? 0) + 1 }));
+    const newCount = await addHype(spotId, 'surf', user?.id ?? null, sessionId);
+    if (newCount > 0) setHypeCounts(prev => ({ ...prev, [spotId]: newCount }));
+  }
+
+  const activeReports = useMemo(
+    () => userReports.filter(r => !isReportExpired(r) && !deletedIds.has(r.id)),
+    [userReports, deletedIds],
+  );
+
+  function handleDeleteReport(report: (typeof activeReports)[0]) {
+    Alert.alert('Remove this report?', `${report.emoji} ${report.label}`, [
+      { text: 'Cancel', style: 'cancel' },
+      {
+        text: 'Remove',
+        style: 'destructive',
+        onPress: async () => {
+          const ok = await deleteReport(report.id, sessionId, user?.id ?? null);
+          if (ok) setDeletedIds(prev => new Set([...prev, report.id]));
+        },
+      },
+    ]);
+  }
+
+  const offsetReports = useMemo(() => {
+    const groups = new Map<string, UserReport[]>();
+    for (const r of activeReports) {
+      const key = `${r.coordinate.latitude.toFixed(4)},${r.coordinate.longitude.toFixed(4)}`;
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key)!.push(r);
+    }
+    return activeReports.map(r => {
+      const key = `${r.coordinate.latitude.toFixed(4)},${r.coordinate.longitude.toFixed(4)}`;
+      const group = groups.get(key)!;
+      return { report: r, coordinate: getOffsetCoordinate(r.coordinate, group.indexOf(r), group.length) };
+    });
+  }, [activeReports]);
+
+  useEffect(() => {
+    if (!focusSpotId) return;
+    const idx = spots.findIndex(s => s.id === focusSpotId);
+    if (idx < 0) return;
+    const spot = spots[idx];
+    setSelectedSpot(spot);
+    setDrawerTab('spots');
+    mapRef.current?.animateToRegion(
+      { latitude: spot.coordinate.latitude, longitude: spot.coordinate.longitude, latitudeDelta: 0.12, longitudeDelta: 0.28 },
+      420,
+    );
+    cardScrollRef.current?.scrollTo({ x: Math.max(0, idx * (CARD_WIDTH + CARD_GAP)), animated: true });
+    onFocusHandled?.();
+  }, [focusSpotId]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const reportCountBySpot = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const r of activeReports) {
+      if (r.spotId) counts[r.spotId] = (counts[r.spotId] ?? 0) + 1;
+    }
+    return counts;
+  }, [activeReports]);
+
+  function handleRegionChange(region: Region) {
+    const nowClustered = region.latitudeDelta > CLUSTER_THRESHOLD;
+    if (nowClustered !== clusteredRef.current) {
+      clusteredRef.current = nowClustered;
+      setIsClustered(nowClustered);
+    }
+  }
+
+  function selectSpot(spot: SurfSpot, idx: number) {
+    setSelectedSpot(spot);
+    setDrawerTab('spots');
+    mapRef.current?.animateToRegion(
+      {
+        latitude: spot.coordinate.latitude,
+        longitude: spot.coordinate.longitude,
+        latitudeDelta: 0.12,
+        longitudeDelta: 0.28,
+      },
+      420,
+    );
+    cardScrollRef.current?.scrollTo({
+      x: Math.max(0, idx * (CARD_WIDTH + CARD_GAP)),
+      animated: true,
+    });
+  }
+
+  async function handleLocateMe() {
+    const { status } = await Location.requestForegroundPermissionsAsync();
+    if (status !== 'granted') return;
+    const loc = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced });
+    const coord = { latitude: loc.coords.latitude, longitude: loc.coords.longitude };
+    setUserLocation(coord);
+    mapRef.current?.animateToRegion({ ...coord, latitudeDelta: 0.15, longitudeDelta: 0.30 }, 600);
+  }
+
+  const dominantSwellDir =
+    spots.find((s) => s.rating === 'PUMPING')?.swellDirection ?? spots[0]?.swellDirection ?? 'S';
+  const arrowChar = COMPASS_ARROW[dominantSwellDir] ?? '↑';
+
+  return (
+    <View style={styles.container}>
+      {/* ── MAP SECTION — 60% ── */}
+      <View style={styles.mapSection}>
+        <MapView
+          ref={mapRef}
+          style={StyleSheet.absoluteFillObject}
+          initialRegion={INITIAL_REGION}
+          customMapStyle={OCEAN_MAP_STYLE}
+          rotateEnabled={false}
+          showsUserLocation={false}
+          showsCompass={false}
+          showsScale={false}
+          showsPointsOfInterest={false}
+          showsBuildings={false}
+          onRegionChange={handleRegionChange}
+        >
+          {SWELL_POSITIONS.map((coord, i) => (
+            <Marker
+              key={`swell-${i}`}
+              coordinate={coord}
+              tracksViewChanges={false}
+              anchor={{ x: 0.5, y: 0.5 }}
+            >
+              <View style={styles.swellArrow}>
+                <Text style={styles.swellArrowText}>{arrowChar}</Text>
+              </View>
+            </Marker>
+          ))}
+
+          {spots.map((spot) => {
+            const ripColor = RIP_COLORS[spot.ripCurrentRisk];
+            const beachLat = spot.coordinate.latitude - 0.007;
+            return (
+              <Polyline
+                key={`rip-${spot.id}`}
+                coordinates={[
+                  { latitude: beachLat, longitude: spot.coordinate.longitude - 0.020 },
+                  { latitude: beachLat, longitude: spot.coordinate.longitude + 0.020 },
+                ]}
+                strokeColor={ripColor}
+                strokeWidth={5}
+              />
+            );
+          })}
+
+          {spots.map((spot, idx) => {
+            const isSelected = spot.id === selectedSpot?.id;
+            const circleColor = RATING_COLORS[spot.rating];
+            const heightLabel = spot.waveHeight.replace(' ft', '').replace('–', '-');
+            const reportCount = reportCountBySpot[spot.id] ?? 0;
+            return (
+              <Marker
+                key={`spot-${spot.id}-${isClustered ? 'c' : 'e'}`}
+                coordinate={spot.coordinate}
+                onPress={() => selectSpot(spot, idx)}
+                tracksViewChanges={true}
+                anchor={{ x: 0.5, y: 0.5 }}
+              >
+                <View style={styles.spotMarkerWrap}>
+                  <View
+                    style={[
+                      styles.spotCircle,
+                      { backgroundColor: circleColor },
+                      isSelected && styles.spotCircleSelected,
+                    ]}
+                  >
+                    <Text style={[styles.spotCircleText, isSelected && styles.spotCircleTextLg]}>
+                      {heightLabel}
+                    </Text>
+                    <Text style={styles.spotCircleUnit}>ft</Text>
+                  </View>
+                  {isClustered && reportCount > 0 && (
+                    <View style={styles.clusterBadge}>
+                      <Text style={styles.clusterBadgeText}>{reportCount}</Text>
+                    </View>
+                  )}
+                  {(hypeCounts[spot.id] ?? 0) > 0 && (
+                    <View style={styles.hypeBadge}>
+                      <Text style={styles.hypeBadgeText}>{hypeCounts[spot.id]}</Text>
+                    </View>
+                  )}
+                </View>
+              </Marker>
+            );
+          })}
+
+          {/* Individual hazard markers — only when zoomed in */}
+          {!isClustered && offsetReports.map(({ report, coordinate }) => (
+            <Marker
+              key={report.id}
+              coordinate={coordinate}
+              tracksViewChanges={false}
+              anchor={{ x: 0.5, y: 0.5 }}
+            >
+              <View style={styles.reportBubble}>
+                <Text style={styles.reportEmoji}>{report.emoji}</Text>
+                {report.source && (
+                  <Text style={[styles.reportSourceLabel, { color: SOURCE_COLOR[report.source] }]}>
+                    {SOURCE_LABEL[report.source]}
+                  </Text>
+                )}
+              </View>
+            </Marker>
+          ))}
+
+          {userLocation && (
+            <Marker
+              coordinate={userLocation}
+              anchor={{ x: 0.5, y: 0.5 }}
+              tracksViewChanges
+            >
+              <View style={styles.userLocWrap}>
+                <Animated.View
+                  style={[
+                    styles.userLocPulse,
+                    { transform: [{ scale: pulseScale }], opacity: pulseOpacity },
+                  ]}
+                />
+                <View style={styles.userLocDot} />
+              </View>
+            </Marker>
+          )}
+        </MapView>
+
+        {/* Rating legend */}
+        <View style={styles.legend}>
+          {(Object.entries(RATING_COLORS) as [SurfRating, string][]).map(([rating, color]) => (
+            <View key={rating} style={styles.legendItem}>
+              <View style={[styles.legendDot, { backgroundColor: color }]} />
+              <Text style={styles.legendLabel}>{rating}</Text>
+            </View>
+          ))}
+        </View>
+
+        {/* Search + Locate-me */}
+        <View style={styles.floatingBtns}>
+          <TouchableOpacity style={styles.floatBtn} activeOpacity={0.8}>
+            <Text style={styles.floatBtnIcon}>🔍</Text>
+          </TouchableOpacity>
+          <TouchableOpacity style={styles.floatBtn} onPress={handleLocateMe} activeOpacity={0.8}>
+            <Text style={styles.floatBtnIcon}>📍</Text>
+          </TouchableOpacity>
+        </View>
+      </View>
+
+      {/* ── BOTTOM DRAWER — 40% ── */}
+      <View style={styles.drawer}>
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          style={styles.pillRow}
+          contentContainerStyle={styles.pillRowContent}
+        >
+          {(['spots', 'hazards', 'swell'] as DrawerTab[]).map((tab) => {
+            const LABELS: Record<DrawerTab, string> = {
+              spots: 'Surf Spots',
+              hazards: 'Hazard Reports',
+              swell: 'Swell Data',
+            };
+            return (
+              <TouchableOpacity
+                key={tab}
+                style={[styles.pill, drawerTab === tab && styles.pillActive]}
+                onPress={() => setDrawerTab(tab)}
+                activeOpacity={0.8}
+              >
+                <Text style={[styles.pillText, drawerTab === tab && styles.pillTextActive]}>
+                  {LABELS[tab]}
+                </Text>
+              </TouchableOpacity>
+            );
+          })}
+        </ScrollView>
+
+        {drawerTab === 'spots' && (
+          <ScrollView
+            ref={cardScrollRef}
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={styles.cardListContent}
+            style={styles.cardList}
+          >
+            {spots.map((spot, idx) => {
+              const isSelected = spot.id === selectedSpot?.id;
+              const ratingColor = RATING_COLORS[spot.rating];
+              const displayHype = hypeCounts[spot.id] ?? spot.hypeCount;
+              const alreadyHyped = hypedSpots.has(spot.id);
+              return (
+                <TouchableOpacity
+                  key={spot.id}
+                  style={[styles.spotCard, isSelected && styles.spotCardSelected]}
+                  onPress={() => selectSpot(spot, idx)}
+                  activeOpacity={0.85}
+                >
+                  <View style={styles.cardTopRow}>
+                    <View style={[styles.ratingDot, { backgroundColor: ratingColor }]} />
+                    <Text style={[styles.cardRatingLabel, { color: ratingColor }]}>{spot.rating}</Text>
+                  </View>
+                  <Text style={styles.cardName} numberOfLines={1}>{spot.name}</Text>
+                  <Text style={styles.cardWave}>{spot.waveHeight}</Text>
+                  <View style={styles.cardStatRow}>
+                    <Text style={styles.cardStat}>💨 {spot.windSpeed}</Text>
+                    <Text style={styles.cardStat}>🌡️ {spot.waterTemp}</Text>
+                  </View>
+                  <View style={styles.cardActionRow}>
+                    <TouchableOpacity
+                      style={[styles.hypeBtn, alreadyHyped && styles.hypeBtnActive]}
+                      onPress={() => handleHype(spot.id)}
+                      activeOpacity={0.75}
+                    >
+                      <Text style={styles.hypeBtnEmoji}>🤙</Text>
+                      <Text style={[styles.hypeBtnCount, alreadyHyped && styles.hypeBtnCountActive]}>
+                        {displayHype}
+                      </Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity
+                      style={styles.cardReportBtn}
+                      onPress={() => onDropReport(spot.id)}
+                    >
+                      <Text style={styles.cardReportBtnText}>Report</Text>
+                    </TouchableOpacity>
+                  </View>
+                </TouchableOpacity>
+              );
+            })}
+          </ScrollView>
+        )}
+
+        {drawerTab === 'hazards' && (
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={styles.cardListContent}
+            style={styles.cardList}
+          >
+            {activeReports.length === 0 ? (
+              <View style={styles.emptyCard}>
+                <Text style={styles.emptyCardText}>No hazard reports yet.</Text>
+                <Text style={styles.emptyCardSub}>Be the first to report conditions.</Text>
+              </View>
+            ) : (
+              activeReports.map((r) => {
+                const expiryText = formatTimeUntilExpiry(r);
+                const expiringSoon = getTimeUntilExpiry(r).isExpiringSoon;
+                const srcLabel = r.source ? SOURCE_LABEL[r.source] : null;
+                const srcColor = r.source ? SOURCE_COLOR[r.source] : colors.textMuted;
+                const isConfirmed = r.source === 'confirmed';
+                const canConfirm = !isConfirmed && !!user && !!onConfirmReport;
+                const canDelete = r.sessionId === sessionId || (!!user?.id && r.userId === user.id);
+                return (
+                  <View key={r.id} style={styles.hazardCard}>
+                    <Text style={styles.hazardCardEmoji}>{r.emoji}</Text>
+                    <Text style={styles.hazardCardLabel}>{r.label}</Text>
+                    {srcLabel && (
+                      <Text style={[styles.hazardCardSource, { color: srcColor }]}>{srcLabel}</Text>
+                    )}
+                    {expiryText && (
+                      <Text style={[styles.hazardCardTime, expiringSoon && styles.hazardCardTimeAmber]}>
+                        {expiryText}
+                      </Text>
+                    )}
+                    {isConfirmed ? (
+                      <View style={styles.confirmedBadge}>
+                        <Text style={styles.confirmedBadgeText}>✓ Confirmed</Text>
+                      </View>
+                    ) : canConfirm ? (
+                      <TouchableOpacity
+                        style={styles.confirmBtn}
+                        onPress={() => onConfirmReport(r.id)}
+                        activeOpacity={0.75}
+                      >
+                        <Text style={styles.confirmBtnText}>Confirm</Text>
+                      </TouchableOpacity>
+                    ) : null}
+                    {canDelete && (
+                      <TouchableOpacity
+                        style={styles.hazardDeleteBtn}
+                        onPress={() => handleDeleteReport(r)}
+                        activeOpacity={0.7}
+                      >
+                        <Text style={styles.hazardDeleteBtnText}>✕</Text>
+                      </TouchableOpacity>
+                    )}
+                  </View>
+                );
+              })
+            )}
+          </ScrollView>
+        )}
+
+        {drawerTab === 'swell' && (
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={styles.cardListContent}
+            style={styles.cardList}
+          >
+            {spots.map((spot) => (
+              <View key={spot.id} style={styles.swellCard}>
+                <Text style={styles.swellCardName} numberOfLines={1}>{spot.name}</Text>
+                <Text style={styles.swellCardArrow}>
+                  {COMPASS_ARROW[spot.swellDirection] ?? '↑'}
+                </Text>
+                <Text style={styles.swellCardDir}>{spot.swellDirection}</Text>
+                <Text style={styles.swellCardHeight}>{spot.waveHeight}</Text>
+                <Text style={styles.swellCardWind}>
+                  💨 {spot.windSpeed} {spot.windDirection}
+                </Text>
+              </View>
+            ))}
+          </ScrollView>
+        )}
+      </View>
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  container: {
+    flex: 1,
+    backgroundColor: '#071320',
+  },
+
+  // Map section (60%)
+  mapSection: {
+    flex: 3,
+  },
+  swellArrow: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    backgroundColor: 'rgba(255,255,255,0.10)',
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.22)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  swellArrowText: {
+    color: 'rgba(255,255,255,0.65)',
+    fontSize: 17,
+    fontWeight: '700',
+  },
+
+  // Spot marker wrapper (larger than circle to allow badge overflow)
+  spotMarkerWrap: {
+    width: 64,
+    height: 64,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  spotCircle: {
+    width: 48,
+    height: 48,
+    borderRadius: 24,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderWidth: 2.5,
+    borderColor: 'rgba(255,255,255,0.28)',
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 3 },
+    shadowOpacity: 0.45,
+    shadowRadius: 5,
+    elevation: 7,
+  },
+  spotCircleSelected: {
+    width: 60,
+    height: 60,
+    borderRadius: 30,
+    borderWidth: 3,
+    borderColor: '#00c896',
+    shadowColor: '#00c896',
+    shadowOpacity: 0.6,
+    shadowRadius: 8,
+    elevation: 12,
+  },
+  spotCircleText: {
+    color: '#fff',
+    fontSize: 12,
+    fontFamily: 'DMSans_700Bold',
+    lineHeight: 14,
+  },
+  spotCircleTextLg: {
+    fontSize: 13,
+  },
+  spotCircleUnit: {
+    color: 'rgba(255,255,255,0.72)',
+    fontSize: 9,
+    fontFamily: 'DMSans_400Regular',
+    lineHeight: 10,
+  },
+
+  // Cluster badge — positioned top-right of spotMarkerWrap
+  clusterBadge: {
+    position: 'absolute',
+    top: 4,
+    right: 4,
+    backgroundColor: '#e03b2f',
+    borderRadius: 10,
+    minWidth: 20,
+    height: 20,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 4,
+    borderWidth: 2,
+    borderColor: '#fff',
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 1 },
+    shadowOpacity: 0.4,
+    shadowRadius: 3,
+    elevation: 6,
+  },
+  clusterBadgeText: {
+    color: '#fff',
+    fontSize: 10,
+    fontFamily: 'DMSans_700Bold',
+    lineHeight: 13,
+  },
+
+  // Hype count badge — bottom-right of spot marker, always visible
+  hypeBadge: {
+    position: 'absolute',
+    bottom: 0,
+    right: 0,
+    backgroundColor: '#1a9e75',
+    borderRadius: 8,
+    minWidth: 18,
+    height: 16,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 3,
+    borderWidth: 1.5,
+    borderColor: '#fff',
+  },
+  hypeBadgeText: {
+    color: '#fff',
+    fontSize: 8,
+    fontFamily: 'DMSans_700Bold',
+    lineHeight: 11,
+  },
+
+  reportBubble: {
+    backgroundColor: 'rgba(13,27,42,0.88)',
+    borderRadius: 16,
+    paddingHorizontal: 6,
+    paddingVertical: 4,
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.18)',
+    alignItems: 'center',
+  },
+  reportEmoji: {
+    fontSize: 20,
+  },
+  reportSourceLabel: {
+    fontSize: 8,
+    fontFamily: 'DMSans_500Medium',
+    marginTop: 1,
+  },
+  userLocWrap: {
+    width: 36,
+    height: 36,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  userLocPulse: {
+    position: 'absolute',
+    width: 36,
+    height: 36,
+    borderRadius: 18,
+    backgroundColor: 'rgba(59,130,246,0.35)',
+  },
+  userLocDot: {
+    width: 13,
+    height: 13,
+    borderRadius: 6.5,
+    backgroundColor: '#3b82f6',
+    borderWidth: 2.5,
+    borderColor: '#fff',
+  },
+  legend: {
+    position: 'absolute',
+    top: 12,
+    left: 12,
+    flexDirection: 'row',
+    gap: 6,
+    backgroundColor: 'rgba(9,21,34,0.90)',
+    paddingHorizontal: 9,
+    paddingVertical: 6,
+    borderRadius: 9,
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.10)',
+  },
+  legendItem: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+  },
+  legendDot: {
+    width: 7,
+    height: 7,
+    borderRadius: 3.5,
+  },
+  legendLabel: {
+    color: 'rgba(255,255,255,0.55)',
+    fontSize: 9,
+    fontFamily: 'DMSans_500Medium',
+  },
+  floatingBtns: {
+    position: 'absolute',
+    right: 12,
+    bottom: 16,
+    gap: 10,
+  },
+  floatBtn: {
+    width: 44,
+    height: 44,
+    borderRadius: 22,
+    backgroundColor: 'rgba(9,21,34,0.92)',
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.15)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 3 },
+    shadowOpacity: 0.45,
+    shadowRadius: 6,
+    elevation: 8,
+  },
+  floatBtnIcon: {
+    fontSize: 18,
+  },
+
+  // Bottom drawer (40%)
+  drawer: {
+    flex: 2,
+    backgroundColor: colors.backgroundCard,
+    borderTopWidth: 1,
+    borderTopColor: colors.border,
+    paddingTop: 10,
+  },
+  pillRow: {
+    flexGrow: 0,
+    marginBottom: 10,
+  },
+  pillRowContent: {
+    paddingHorizontal: 14,
+    gap: 8,
+  },
+  pill: {
+    paddingHorizontal: 14,
+    paddingVertical: 7,
+    borderRadius: 20,
+    backgroundColor: colors.backgroundElevated,
+    borderWidth: 1,
+    borderColor: colors.border,
+  },
+  pillActive: {
+    backgroundColor: colors.accent,
+    borderColor: colors.accent,
+  },
+  pillText: {
+    color: colors.textSecondary,
+    fontSize: 12,
+    fontFamily: 'DMSans_700Bold',
+  },
+  pillTextActive: {
+    color: '#fff',
+  },
+  cardList: {
+    flex: 1,
+  },
+  cardListContent: {
+    paddingHorizontal: 14,
+    paddingBottom: 10,
+    gap: CARD_GAP,
+    alignItems: 'flex-start',
+  },
+
+  // Spot cards
+  spotCard: {
+    width: CARD_WIDTH,
+    backgroundColor: '#0b1a2e',
+    borderRadius: 14,
+    padding: 13,
+    borderWidth: 1.5,
+    borderColor: colors.border,
+  },
+  spotCardSelected: {
+    borderColor: '#00c896',
+    shadowColor: '#00c896',
+    shadowOffset: { width: 0, height: 0 },
+    shadowOpacity: 0.5,
+    shadowRadius: 8,
+    elevation: 10,
+    transform: [{ scale: 1.03 }],
+  },
+  cardTopRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    marginBottom: 6,
+  },
+  ratingDot: {
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+  },
+  cardRatingLabel: {
+    fontSize: 10,
+    fontFamily: 'DMSans_700Bold',
+    letterSpacing: 0.5,
+  },
+  cardName: {
+    color: colors.text,
+    fontSize: 13,
+    fontFamily: 'DMSans_700Bold',
+    marginBottom: 4,
+  },
+  cardWave: {
+    color: '#fff',
+    fontSize: 22,
+    fontFamily: 'Syne_700Bold',
+    lineHeight: 26,
+    marginBottom: 6,
+  },
+  cardStatRow: {
+    flexDirection: 'row',
+    gap: 8,
+    marginBottom: 8,
+  },
+  cardStat: {
+    color: colors.textSecondary,
+    fontSize: 11,
+    fontFamily: 'DMSans_400Regular',
+  },
+  cardActionRow: {
+    flexDirection: 'row',
+    gap: 6,
+  },
+  hypeBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    backgroundColor: colors.backgroundElevated,
+    borderRadius: 8,
+    paddingVertical: 6,
+    paddingHorizontal: 8,
+    borderWidth: 1,
+    borderColor: colors.border,
+  },
+  hypeBtnActive: {
+    borderColor: colors.accent,
+    backgroundColor: colors.accentMuted,
+  },
+  hypeBtnEmoji: {
+    fontSize: 12,
+  },
+  hypeBtnCount: {
+    color: colors.textSecondary,
+    fontSize: 11,
+    fontFamily: 'DMSans_700Bold',
+  },
+  hypeBtnCountActive: {
+    color: colors.accentLight,
+  },
+  cardReportBtn: {
+    flex: 1,
+    backgroundColor: colors.backgroundElevated,
+    borderRadius: 8,
+    paddingVertical: 6,
+    alignItems: 'center',
+    borderWidth: 1,
+    borderColor: colors.border,
+  },
+  cardReportBtnText: {
+    color: colors.accent,
+    fontSize: 11,
+    fontFamily: 'DMSans_700Bold',
+  },
+
+  // Hazard cards
+  hazardCard: {
+    width: 130,
+    backgroundColor: '#0b1a2e',
+    borderRadius: 14,
+    padding: 14,
+    borderWidth: 1.5,
+    borderColor: colors.border,
+    alignItems: 'center',
+    gap: 5,
+  },
+  hazardCardEmoji: {
+    fontSize: 30,
+  },
+  hazardCardLabel: {
+    color: colors.text,
+    fontSize: 13,
+    fontFamily: 'DMSans_700Bold',
+    textAlign: 'center',
+  },
+  hazardCardSource: {
+    fontSize: 9,
+    fontFamily: 'DMSans_500Medium',
+  },
+  hazardCardTime: {
+    color: colors.textMuted,
+    fontSize: 10,
+    fontFamily: 'DMSans_400Regular',
+  },
+  hazardCardTimeAmber: {
+    color: '#e6a817',
+  },
+  confirmBtn: {
+    backgroundColor: colors.backgroundElevated,
+    borderRadius: 6,
+    paddingVertical: 4,
+    paddingHorizontal: 10,
+    borderWidth: 1,
+    borderColor: colors.accent,
+    marginTop: 2,
+  },
+  confirmBtnText: {
+    color: colors.accent,
+    fontSize: 10,
+    fontFamily: 'DMSans_700Bold',
+  },
+  confirmedBadge: {
+    backgroundColor: colors.accentMuted,
+    borderRadius: 6,
+    paddingVertical: 4,
+    paddingHorizontal: 10,
+    borderWidth: 1,
+    borderColor: colors.accent,
+    marginTop: 2,
+  },
+  confirmedBadgeText: {
+    color: colors.accentLight,
+    fontSize: 10,
+    fontFamily: 'DMSans_700Bold',
+  },
+  hazardDeleteBtn: {
+    position: 'absolute',
+    top: 6,
+    right: 6,
+    width: 18,
+    height: 18,
+    borderRadius: 9,
+    backgroundColor: '#e03b2f',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  hazardDeleteBtnText: {
+    color: '#fff',
+    fontSize: 9,
+    fontFamily: 'DMSans_700Bold',
+    lineHeight: 12,
+  },
+
+  // Empty state
+  emptyCard: {
+    width: 230,
+    padding: 20,
+    justifyContent: 'center',
+  },
+  emptyCardText: {
+    color: colors.textSecondary,
+    fontSize: 14,
+    fontFamily: 'DMSans_700Bold',
+    marginBottom: 4,
+  },
+  emptyCardSub: {
+    color: colors.textMuted,
+    fontSize: 12,
+    fontFamily: 'DMSans_400Regular',
+  },
+
+  // Swell cards
+  swellCard: {
+    width: CARD_WIDTH,
+    backgroundColor: '#0b1a2e',
+    borderRadius: 14,
+    padding: 14,
+    borderWidth: 1.5,
+    borderColor: colors.border,
+    alignItems: 'center',
+    gap: 3,
+  },
+  swellCardName: {
+    color: colors.textSecondary,
+    fontSize: 11,
+    fontFamily: 'DMSans_500Medium',
+    marginBottom: 4,
+  },
+  swellCardArrow: {
+    color: '#fff',
+    fontSize: 28,
+    lineHeight: 34,
+  },
+  swellCardDir: {
+    color: colors.textMuted,
+    fontSize: 11,
+    fontFamily: 'DMSans_500Medium',
+    letterSpacing: 1,
+  },
+  swellCardHeight: {
+    color: '#fff',
+    fontSize: 20,
+    fontFamily: 'Syne_700Bold',
+    marginTop: 4,
+  },
+  swellCardWind: {
+    color: colors.textSecondary,
+    fontSize: 11,
+    fontFamily: 'DMSans_400Regular',
+    marginTop: 2,
+  },
+});
