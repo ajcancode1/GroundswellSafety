@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from 'react';
-import { View, ActivityIndicator, StyleSheet } from 'react-native';
+import { View, ActivityIndicator, StyleSheet, Text, TouchableOpacity } from 'react-native';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import * as Updates from 'expo-updates';
 import {
   useFonts,
   Syne_400Regular,
@@ -20,6 +21,79 @@ import { AuthProvider } from './src/context/AuthContext';
 import { colors } from './src/theme/colors';
 
 const ONBOARDING_KEY = 'groundswell_onboarding_done';
+
+class ErrorBoundary extends React.Component<
+  { children: React.ReactNode },
+  { hasError: boolean }
+> {
+  constructor(props: { children: React.ReactNode }) {
+    super(props);
+    this.state = { hasError: false };
+  }
+
+  static getDerivedStateFromError(): { hasError: boolean } {
+    return { hasError: true };
+  }
+
+  componentDidCatch(error: Error, info: React.ErrorInfo) {
+    console.error('[Groundswell] Unhandled crash:', error, info);
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <View style={crashStyles.container}>
+          <Text style={crashStyles.logo}>GROUNDSWELL</Text>
+          <Text style={crashStyles.message}>Something went wrong.</Text>
+          <TouchableOpacity
+            style={crashStyles.button}
+            onPress={() => Updates.reloadAsync()}
+            activeOpacity={0.8}
+          >
+            <Text style={crashStyles.buttonText}>Tap to restart</Text>
+          </TouchableOpacity>
+        </View>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+const crashStyles = StyleSheet.create({
+  container: {
+    flex: 1,
+    backgroundColor: '#071320',
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: 32,
+  },
+  logo: {
+    color: '#22c896',
+    fontSize: 22,
+    fontWeight: '800',
+    letterSpacing: 2,
+    marginBottom: 16,
+  },
+  message: {
+    color: '#8aa0b8',
+    fontSize: 16,
+    marginBottom: 32,
+    textAlign: 'center',
+  },
+  button: {
+    backgroundColor: '#1251a3',
+    paddingVertical: 16,
+    paddingHorizontal: 40,
+    borderRadius: 14,
+    borderWidth: 1,
+    borderColor: '#2a7adb',
+  },
+  buttonText: {
+    color: '#fff',
+    fontSize: 16,
+    fontWeight: '700',
+  },
+});
 
 export default function App() {
   const [fontsLoaded] = useFonts({
@@ -49,15 +123,17 @@ export default function App() {
   }
 
   return (
-    <GestureHandlerRootView style={{ flex: 1 }}>
-      {showOnboarding ? (
-        <OnboardingScreen onComplete={() => setShowOnboarding(false)} />
-      ) : (
-        <AuthProvider>
-          <AppNavigator />
-        </AuthProvider>
-      )}
-    </GestureHandlerRootView>
+    <ErrorBoundary>
+      <GestureHandlerRootView style={{ flex: 1 }}>
+        {showOnboarding ? (
+          <OnboardingScreen onComplete={() => setShowOnboarding(false)} />
+        ) : (
+          <AuthProvider>
+            <AppNavigator />
+          </AuthProvider>
+        )}
+      </GestureHandlerRootView>
+    </ErrorBoundary>
   );
 }
 

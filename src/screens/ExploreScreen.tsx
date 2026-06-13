@@ -7,7 +7,9 @@ import {
   SafeAreaView,
   StatusBar,
   ActivityIndicator,
+  AppState,
 } from 'react-native';
+import { useFocusEffect } from '@react-navigation/native';
 import { colors } from '../theme/colors';
 import { SURF_SPOTS, SurfSpot } from '../data/surfSpots';
 import { HIKE_TRAILS, HikeTrail } from '../data/hikeTrails';
@@ -22,22 +24,26 @@ import {
   getCachedAlerts,
   fetchAndCacheWeather,
   getCachedWeather,
+  fetchAndCacheBuoyData,
+  getCachedBuoyData,
   formatElapsed,
   wmoToCondition,
   LiveAlert,
   SpotWeather,
+  BuoyData,
 } from '../lib/liveData';
 import {
   submitReport,
   getActiveReports,
   confirmReport,
+  normalizeReportForMap,
 } from '../lib/supabaseService';
 import { useAuth } from '../context/AuthContext';
-import { ALERT_REFRESH_MS, WEATHER_REFRESH_MS } from '../lib/config';
+import { ALERT_REFRESH_MS, WEATHER_REFRESH_MS, BUOY_REFRESH_MS } from '../lib/config';
 
 type Tab = 'surf' | 'hike';
 
-const REPORT_REFRESH_MS = 5 * 60 * 1000;
+const delay = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 
 function severityToBannerType(s: LiveAlert['severity']): 'danger' | 'warning' | 'info' {
   if (s === 'extreme' || s === 'severe') return 'danger';
@@ -49,6 +55,8 @@ export default function ExploreScreen() {
   const { user, sessionId } = useAuth();
 
   const [activeTab, setActiveTab] = useState<Tab>('surf');
+  const activeTabRef = useRef<Tab>('surf');
+  useEffect(() => { activeTabRef.current = activeTab; }, [activeTab]);
   const [modalVisible, setModalVisible] = useState(false);
   const [reportSpotId, setReportSpotId] = useState<string | undefined>();
 
@@ -64,121 +72,206 @@ export default function ExploreScreen() {
   const [weatherLoading, setWeatherLoading] = useState(false);
   const [weatherTs, setWeatherTs] = useState<number | null>(null);
 
+  const [buoyData, setBuoyData] = useState<BuoyData | null>(null);
+  const [buoyLoading, setBuoyLoading] = useState(true);
+
   const [dbReports, setDbReports] = useState<UserReport[]>([]);
+  const [isRefreshing, setIsRefreshing] = useState(false);
 
   const alertTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const weatherTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
-  const reportTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const buoyTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const appStateRef = useRef(AppState.currentState);
 
-  const loadAlerts = useCallback(async () => {
+  const loadAlerts = useCallback(async (signal?: AbortSignal) => {
+    if (signal?.aborted) return;
     setAlertsLoading(true);
     const { data: cached, ts } = await getCachedAlerts();
-    if (cached.length > 0) {
+    if (cached.length > 0 && !signal?.aborted) {
       setLiveAlerts(cached);
       setAlertsTs(ts);
     }
     try {
-      const fresh = await fetchAndCacheAlerts();
-      if (fresh.length > 0) {
+      const fresh = await fetchAndCacheAlerts(signal);
+      if (fresh.length > 0 && !signal?.aborted) {
         setLiveAlerts(fresh);
         setAlertsTs(Date.now());
       }
     } catch {
       // keep cached
     } finally {
-      setAlertsLoading(false);
+      if (!signal?.aborted) setAlertsLoading(false);
     }
   }, []);
 
-  const loadWeather = useCallback(async () => {
+  // Staggered weather loader — fetches one location at a time with 200ms gaps.
+  // `tab` controls which spots/trails to load; defaults to 'all' for interval ticks.
+  const loadWeather = useCallback(async (tab: 'surf' | 'hike' | 'all' = 'all', signal?: AbortSignal) => {
+    if (signal?.aborted) return;
     setWeatherLoading(true);
 
+    const spotsToLoad = (tab === 'surf' || tab === 'all') ? SURF_SPOTS : [];
+    const trailsToLoad = (tab === 'hike' || tab === 'all') ? HIKE_TRAILS : [];
+
+    // Serve cache immediately
     const cachedSpot: Record<string, SpotWeather> = {};
     const cachedTrail: Record<string, SpotWeather> = {};
     let latestTs: number | null = null;
-
-    for (const s of SURF_SPOTS) {
+    for (const s of spotsToLoad) {
       const { data, ts } = await getCachedWeather(s.id);
-      if (data) {
-        cachedSpot[s.id] = data;
-        if (ts && (!latestTs || ts > latestTs)) latestTs = ts;
-      }
+      if (data) { cachedSpot[s.id] = data; if (ts && (!latestTs || ts > latestTs)) latestTs = ts; }
     }
-    for (const t of HIKE_TRAILS) {
+    for (const t of trailsToLoad) {
       const { data, ts } = await getCachedWeather(t.id);
-      if (data) {
-        cachedTrail[t.id] = data;
-        if (ts && (!latestTs || ts > latestTs)) latestTs = ts;
-      }
+      if (data) { cachedTrail[t.id] = data; if (ts && (!latestTs || ts > latestTs)) latestTs = ts; }
     }
-    if (Object.keys(cachedSpot).length > 0) setSpotWeather(cachedSpot);
-    if (Object.keys(cachedTrail).length > 0) setTrailWeather(cachedTrail);
+    if (Object.keys(cachedSpot).length > 0) setSpotWeather(prev => ({ ...prev, ...cachedSpot }));
+    if (Object.keys(cachedTrail).length > 0) setTrailWeather(prev => ({ ...prev, ...cachedTrail }));
     if (latestTs) setWeatherTs(latestTs);
 
     try {
-      const [freshSpotResults, freshTrailResults] = await Promise.all([
-        Promise.all(SURF_SPOTS.map(s => fetchAndCacheWeather(s.id, s.coordinate.latitude, s.coordinate.longitude, false))),
-        Promise.all(HIKE_TRAILS.map(t => fetchAndCacheWeather(t.id, t.coordinate.latitude, t.coordinate.longitude, true))),
-      ]);
-
-      const newSpot: Record<string, SpotWeather> = {};
-      SURF_SPOTS.forEach((s, i) => { if (freshSpotResults[i]) newSpot[s.id] = freshSpotResults[i]!; });
-      const newTrail: Record<string, SpotWeather> = {};
-      HIKE_TRAILS.forEach((t, i) => { if (freshTrailResults[i]) newTrail[t.id] = freshTrailResults[i]!; });
-
-      if (Object.keys(newSpot).length > 0) setSpotWeather(prev => ({ ...prev, ...newSpot }));
-      if (Object.keys(newTrail).length > 0) setTrailWeather(prev => ({ ...prev, ...newTrail }));
-      setWeatherTs(Date.now());
+      // Stagger live fetches — 200ms between each to avoid thundering-herd crashes
+      for (const s of spotsToLoad) {
+        if (signal?.aborted) return;
+        const result = await fetchAndCacheWeather(s.id, s.coordinate.latitude, s.coordinate.longitude, false, signal);
+        if (result && !signal?.aborted) setSpotWeather(prev => ({ ...prev, [s.id]: result }));
+        if (!signal?.aborted) await delay(200);
+      }
+      for (const t of trailsToLoad) {
+        if (signal?.aborted) return;
+        const result = await fetchAndCacheWeather(t.id, t.coordinate.latitude, t.coordinate.longitude, true, signal);
+        if (result && !signal?.aborted) setTrailWeather(prev => ({ ...prev, [t.id]: result }));
+        if (!signal?.aborted) await delay(200);
+      }
+      if (!signal?.aborted) setWeatherTs(Date.now());
     } catch {
       // keep cached
     } finally {
-      setWeatherLoading(false);
+      if (!signal?.aborted) setWeatherLoading(false);
     }
   }, []);
 
-  const loadReports = useCallback(async () => {
+  const loadBuoyData = useCallback(async (signal?: AbortSignal) => {
+    if (signal?.aborted) return;
+    setBuoyLoading(true);
+    const { data: cached } = await getCachedBuoyData();
+    if (cached && !signal?.aborted) {
+      setBuoyData(cached);
+      setBuoyLoading(false);
+    }
+    try {
+      const fresh = await fetchAndCacheBuoyData(signal);
+      if (fresh && !signal?.aborted) setBuoyData(fresh);
+    } catch {
+      // keep cached
+    } finally {
+      if (!signal?.aborted) setBuoyLoading(false);
+    }
+  }, []);
+
+  const loadReports = useCallback(async (signal?: AbortSignal) => {
+    if (signal?.aborted) return;
     try {
       const [surfResults, hikeResults] = await Promise.all([
         Promise.all(SURF_SPOTS.map(s => getActiveReports(s.id, 'surf'))),
         Promise.all(HIKE_TRAILS.map(t => getActiveReports(t.id, 'hike'))),
       ]);
       const all = [...surfResults.flat(), ...hikeResults.flat()];
-      if (all.length > 0) setDbReports(all);
+      const sanitized = all
+        .map(r => normalizeReportForMap(r))
+        .filter((r): r is UserReport => r !== null);
+      const seen = new Set<string>();
+      const deduped = sanitized.filter(r => {
+        if (seen.has(r.id)) return false;
+        seen.add(r.id);
+        return true;
+      });
+      if (deduped.length > 0 && !signal?.aborted) {
+        requestAnimationFrame(() => { if (!signal?.aborted) setDbReports(deduped); });
+      }
     } catch {
       // keep existing
     }
   }, []);
 
+  useFocusEffect(
+    useCallback(() => {
+      const controller = new AbortController();
+      const { signal } = controller;
+      const tab = activeTabRef.current;
+      const otherTab: Tab = tab === 'surf' ? 'hike' : 'surf';
+
+      // Stagger all API loads — spot locations are static so the map renders
+      // immediately, then each data source lands one at a time to avoid
+      // simultaneous state updates crashing the map on first paint.
+      const weatherId = setTimeout(() => {
+        if (!signal.aborted) loadWeather(tab, signal);
+      }, 1000);
+      const weatherOtherId = setTimeout(() => {
+        if (!signal.aborted) loadWeather(otherTab, signal);
+      }, 1500);
+      const reportsId = setTimeout(() => {
+        if (!signal.aborted) loadReports(signal);
+      }, 2000);
+      const buoyId = setTimeout(() => {
+        if (!signal.aborted) loadBuoyData(signal);
+      }, 3000);
+      const alertsId = setTimeout(() => {
+        if (!signal.aborted) loadAlerts(signal);
+      }, 4000);
+
+      if (!alertTimerRef.current) alertTimerRef.current = setInterval(() => loadAlerts(), ALERT_REFRESH_MS);
+      if (!weatherTimerRef.current) weatherTimerRef.current = setInterval(() => loadWeather('all'), WEATHER_REFRESH_MS);
+      if (!buoyTimerRef.current) buoyTimerRef.current = setInterval(() => loadBuoyData(), BUOY_REFRESH_MS);
+
+      return () => {
+        controller.abort();
+        clearTimeout(weatherId);
+        clearTimeout(weatherOtherId);
+        clearTimeout(reportsId);
+        clearTimeout(buoyId);
+        clearTimeout(alertsId);
+        if (alertTimerRef.current) { clearInterval(alertTimerRef.current); alertTimerRef.current = null; }
+        if (weatherTimerRef.current) { clearInterval(weatherTimerRef.current); weatherTimerRef.current = null; }
+        if (buoyTimerRef.current) { clearInterval(buoyTimerRef.current); buoyTimerRef.current = null; }
+      };
+    }, [loadAlerts, loadWeather, loadReports, loadBuoyData]),
+  );
+
   useEffect(() => {
-    loadAlerts();
-    loadWeather();
-    loadReports();
+    const sub = AppState.addEventListener('change', (nextState) => {
+      if (appStateRef.current.match(/inactive|background/) && nextState === 'active') {
+        loadReports();
+      }
+      appStateRef.current = nextState;
+    });
+    return () => sub.remove();
+  }, [loadReports]);
 
-    alertTimerRef.current = setInterval(loadAlerts, ALERT_REFRESH_MS);
-    weatherTimerRef.current = setInterval(loadWeather, WEATHER_REFRESH_MS);
-    reportTimerRef.current = setInterval(loadReports, REPORT_REFRESH_MS);
-
-    return () => {
-      if (alertTimerRef.current) clearInterval(alertTimerRef.current);
-      if (weatherTimerRef.current) clearInterval(weatherTimerRef.current);
-      if (reportTimerRef.current) clearInterval(reportTimerRef.current);
-    };
-  }, [loadAlerts, loadWeather, loadReports]);
+  const handleRefresh = useCallback(async () => {
+    setIsRefreshing(true);
+    await Promise.all([loadAlerts(), loadWeather('all'), loadReports(), loadBuoyData()]);
+    setIsRefreshing(false);
+  }, [loadAlerts, loadWeather, loadReports, loadBuoyData]);
 
   const liveSurfSpots: SurfSpot[] = useMemo(() => {
     const updatedLabel = weatherTs ? formatElapsed(weatherTs) : null;
+    const waveHeight = buoyLoading && !buoyData ? 'Fetching...' : buoyData ? buoyData.waveHeight : 'No buoy data';
+    const waterTemp = buoyData ? buoyData.waterTemp : null;
     return SURF_SPOTS.map(spot => {
       const w = spotWeather[spot.id];
-      if (!w) return spot;
       return {
         ...spot,
-        windSpeed: w.windSpeed,
-        windDirection: w.windDirection,
-        waterTemp: w.temperature,
+        waveHeight,
+        waterTemp: waterTemp ?? spot.waterTemp,
+        swellDirection: buoyData ? buoyData.swellDirection : spot.swellDirection,
+        swellPeriod: buoyData ? buoyData.period : undefined,
+        windSpeed: w ? w.windSpeed : spot.windSpeed,
+        windDirection: w ? w.windDirection : spot.windDirection,
         lastUpdated: updatedLabel ?? spot.lastUpdated,
       };
     });
-  }, [spotWeather, weatherTs]);
+  }, [spotWeather, weatherTs, buoyData, buoyLoading]);
 
   const liveHikeTrails: HikeTrail[] = useMemo(() => {
     const updatedLabel = weatherTs ? formatElapsed(weatherTs) : null;
@@ -238,7 +331,14 @@ export default function ExploreScreen() {
     const surfSpot = SURF_SPOTS.find(s => s.id === reportSpotId);
     const hikeTrail = HIKE_TRAILS.find(t => t.id === reportSpotId);
     const spot = surfSpot ?? hikeTrail;
-    await submitReport({
+    console.log('[ExploreScreen] REPORT SUBMIT PAYLOAD', {
+      spotId: reportSpotId,
+      spotType: surfSpot ? 'surf' : 'hike',
+      hazardKey: data.hazardKey,
+      latitude: spot?.coordinate.latitude,
+      longitude: spot?.coordinate.longitude,
+    });
+    const success = await submitReport({
       spotId: reportSpotId,
       spotType: surfSpot ? 'surf' : 'hike',
       hazardKey: data.hazardKey,
@@ -248,13 +348,13 @@ export default function ExploreScreen() {
       userId: user?.id ?? null,
       sessionId,
     });
-    loadReports();
+    console.log('[ExploreScreen] REPORT SUBMIT RESULT', success);
   }
 
   async function handleConfirmReport(reportId: string) {
     if (!user) return;
     await confirmReport(reportId, user.id);
-    loadReports();
+    setTimeout(() => { loadReports(); }, 3000);
   }
 
   function handleBestSurfTap(spotId: string) {
@@ -318,7 +418,7 @@ export default function ExploreScreen() {
       ))}
 
       <View style={styles.mapContainer}>
-        {activeTab === 'surf' ? (
+        {activeTab === 'surf' && (
           <SurfMapView
             spots={liveSurfSpots}
             userReports={activeSurfReports}
@@ -326,14 +426,19 @@ export default function ExploreScreen() {
             onConfirmReport={handleConfirmReport}
             focusSpotId={focusSurfSpotId}
             onFocusHandled={() => setFocusSurfSpotId(null)}
+            onRefresh={handleRefresh}
+            refreshing={isRefreshing}
           />
-        ) : (
+        )}
+        {activeTab === 'hike' && (
           <HikeMapView
             trails={liveHikeTrails}
             userReports={activeHikeReports}
             onDropReport={openReport}
             focusTrailId={focusHikeTrailId}
             onFocusHandled={() => setFocusHikeTrailId(null)}
+            onRefresh={handleRefresh}
+            refreshing={isRefreshing}
           />
         )}
       </View>
@@ -345,6 +450,7 @@ export default function ExploreScreen() {
         onSubmit={(data) => {
           handleSubmitReport(data);
         }}
+        onDismiss={() => setTimeout(() => loadReports(), 3000)}
       />
     </SafeAreaView>
   );

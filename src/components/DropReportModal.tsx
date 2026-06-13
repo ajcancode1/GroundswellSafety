@@ -26,6 +26,7 @@ interface DropReportModalProps {
   spotName?: string;
   onClose: () => void;
   onSubmit: (data: DropReportData) => void;
+  onDismiss?: () => void;
 }
 
 interface HazardPickerItem {
@@ -58,6 +59,7 @@ export default function DropReportModal({
   spotName,
   onClose,
   onSubmit,
+  onDismiss,
 }: DropReportModalProps) {
   const [selected, setSelected] = useState<HazardPickerItem | null>(null);
   const [note, setNote] = useState('');
@@ -85,7 +87,7 @@ export default function DropReportModal({
   const expiryHours = selected ? (HAZARD_EXPIRY_HOURS[selected.key] ?? 4) : null;
 
   return (
-    <Modal visible={visible} transparent animationType="slide" onRequestClose={handleClose}>
+    <Modal visible={visible} transparent animationType="slide" onRequestClose={handleClose} onDismiss={onDismiss}>
       <Pressable style={styles.overlay} onPress={submitted ? undefined : handleClose}>
         <KeyboardAvoidingView
           behavior={Platform.OS === 'ios' ? 'padding' : undefined}
@@ -101,7 +103,7 @@ export default function DropReportModal({
                   Report live for {expiryHours}h
                 </Text>
                 <Text style={styles.confirmSub}>
-                  Thanks for keeping the community safe 🤙
+                  It may take a few seconds to appear on the map 🤙
                 </Text>
                 <View style={styles.sourcePill}>
                   <Text style={styles.sourcePillText}>👤 Your report is live · Community sourced</Text>

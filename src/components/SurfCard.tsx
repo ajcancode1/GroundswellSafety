@@ -126,9 +126,19 @@ export default function SurfCard({ spot, onDropReport, isSelected }: SurfCardPro
         </View>
         <View style={styles.statDivider} />
         <View style={styles.stat}>
-          <Text style={styles.statEmoji}>{TIDE_ARROW[spot.tideDirection]}</Text>
-          <Text style={styles.statValue} numberOfLines={1}>{spot.tide.split('—')[0].trim()}</Text>
-          <Text style={styles.statLabel}>Tide</Text>
+          {spot.swellPeriod ? (
+            <>
+              <Text style={styles.statEmoji}>🧭</Text>
+              <Text style={styles.statValue} numberOfLines={1}>{spot.swellDirection}</Text>
+              <Text style={styles.statLabel}>{spot.swellPeriod}</Text>
+            </>
+          ) : (
+            <>
+              <Text style={styles.statEmoji}>{TIDE_ARROW[spot.tideDirection]}</Text>
+              <Text style={styles.statValue} numberOfLines={1}>{spot.tide.split('—')[0].trim()}</Text>
+              <Text style={styles.statLabel}>Tide</Text>
+            </>
+          )}
         </View>
       </View>
 

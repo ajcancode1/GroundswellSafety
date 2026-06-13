@@ -1,5 +1,5 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { NOAA_BEACH_HAZARDS, NOAA_RIP_CURRENT, NOAA_MARINE_STATEMENT, OPEN_METEO_BASE } from './config';
+import { NOAA_ZONE_ALERTS, OPEN_METEO_BASE, NOAA_BUOY_44025 } from './config';
 
 export interface LiveAlert {
   id: string;
@@ -9,6 +9,7 @@ export interface LiveAlert {
   severity: 'extreme' | 'severe' | 'moderate' | 'minor';
   time: string;
   source: string;
+  note?: string;
 }
 
 export interface SpotWeather {
@@ -53,9 +54,10 @@ function formatAlertTime(dateStr: string): string {
   }
 }
 
-async function fetchNOAAFeatures(url: string): Promise<any[]> {
+async function fetchNOAAFeatures(url: string, signal?: AbortSignal): Promise<any[]> {
   try {
     const res = await fetch(url, {
+      signal,
       headers: {
         'User-Agent': '(Groundswell App, app@groundswell.surf)',
         Accept: 'application/geo+json',
@@ -69,36 +71,27 @@ async function fetchNOAAFeatures(url: string): Promise<any[]> {
   }
 }
 
-export async function fetchAndCacheAlerts(): Promise<LiveAlert[]> {
-  const [beachFeats, ripFeats, marineFeats] = await Promise.all([
-    fetchNOAAFeatures(NOAA_BEACH_HAZARDS),
-    fetchNOAAFeatures(NOAA_RIP_CURRENT),
-    fetchNOAAFeatures(NOAA_MARINE_STATEMENT),
-  ]);
+export async function fetchAndCacheAlerts(signal?: AbortSignal): Promise<LiveAlert[]> {
+  const features = await fetchNOAAFeatures(NOAA_ZONE_ALERTS, signal);
 
   const seen = new Set<string>();
   const alerts: LiveAlert[] = [];
 
-  for (const f of [...beachFeats, ...ripFeats, ...marineFeats]) {
+  for (const f of features) {
     const p = f?.properties;
     if (!p) continue;
     const uid = p.id ?? p['@id'] ?? f.id ?? `${Date.now()}-${Math.random()}`;
     if (seen.has(uid)) continue;
     seen.add(uid);
 
-    const title = p.headline || p.event || 'NOAA Alert';
-    const shortTitle = title.length > 80 ? title.slice(0, 77) + '...' : title;
-    const rawSource: string = p.senderName ?? 'NWS';
-    const source = rawSource.toLowerCase().startsWith('nws') ? 'NWS' : rawSource;
-
     alerts.push({
       id: uid,
-      title: shortTitle,
-      body: p.description ?? p.instruction ?? '',
+      title: p.event || 'NOAA Alert',
+      body: p.headline ?? p.description ?? '',
       category: mapCategory(p.event ?? ''),
       severity: mapSeverity(p.severity ?? 'Moderate'),
       time: formatAlertTime(p.effective ?? p.sent ?? ''),
-      source,
+      source: 'NWS New York',
     });
   }
 
@@ -126,18 +119,19 @@ export async function fetchAndCacheWeather(
   lat: number,
   lon: number,
   isTrail = false,
+  signal?: AbortSignal,
 ): Promise<SpotWeather | null> {
   try {
     const currentVars = isTrail
-      ? 'temperature_2m,windspeed_10m,winddirection_10m,precipitation,weathercode'
-      : 'temperature_2m,windspeed_10m,winddirection_10m';
+      ? 'windspeed_10m,temperature_2m,winddirection_10m,weathercode,precipitation'
+      : 'windspeed_10m,temperature_2m,winddirection_10m,weathercode';
 
     const url =
       `${OPEN_METEO_BASE}?latitude=${lat}&longitude=${lon}` +
       `&current=${currentVars}` +
       `&windspeed_unit=mph&temperature_unit=fahrenheit`;
 
-    const res = await fetch(url);
+    const res = await fetch(url, { signal });
     if (!res.ok) return null;
 
     const json = await res.json();
@@ -180,6 +174,76 @@ export function formatElapsed(ts: number | null): string {
   if (mins < 60) return `${mins} min ago`;
   const hrs = Math.floor(mins / 60);
   return hrs === 1 ? '1 hr ago' : `${hrs} hrs ago`;
+}
+
+// ── NOAA NDBC Buoy 44025 ──────────────────────────────────────────────────
+
+export interface BuoyData {
+  waveHeight: string;     // e.g. "4.2 ft"
+  period: string;         // e.g. "8s period"
+  swellDirection: string; // cardinal, e.g. "SW"
+  waterTemp: string;      // e.g. "64°F"
+}
+
+const CACHE_BUOY = 'gs_buoy44025_v1';
+const CACHE_BUOY_TS = 'gs_buoy44025_ts_v1';
+
+// Columns: YY MM DD hh mm WDIR WSPD GST WVHT DPD APD MWD PRES ATMP WTMP DEWP VIS PTDY TIDE
+//           0  1  2  3  4   5    6   7    8   9  10  11  12   13   14  15   16  17   18
+export async function fetchAndCacheBuoyData(signal?: AbortSignal): Promise<BuoyData | null> {
+  try {
+    const res = await fetch(NOAA_BUOY_44025, {
+      signal,
+      headers: { 'User-Agent': '(Groundswell App, app@groundswell.surf)' },
+    });
+    if (!res.ok) return null;
+    const text = await res.text();
+    const dirs = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'];
+
+    for (const line of text.split('\n')) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith('#')) continue;
+      const cols = trimmed.split(/\s+/);
+      if (cols.length < 15) continue;
+      const wvht = cols[8];
+      const dpd = cols[9];
+      const mwd = cols[11];
+      const wtmp = cols[14];
+      if (wvht === 'MM' || dpd === 'MM' || mwd === 'MM' || wtmp === 'MM') continue;
+
+      const waveM = parseFloat(wvht);
+      const periodS = parseFloat(dpd);
+      const mwdDeg = parseFloat(mwd);
+      const tempC = parseFloat(wtmp);
+      if (isNaN(waveM) || isNaN(periodS) || isNaN(mwdDeg) || isNaN(tempC)) continue;
+
+      const buoy: BuoyData = {
+        waveHeight: `${(waveM * 3.281).toFixed(1)} ft`,
+        period: `${Math.round(periodS)}s period`,
+        swellDirection: dirs[Math.round(mwdDeg / 45) % 8],
+        waterTemp: `${Math.round(tempC * 9 / 5 + 32)}°F`,
+      };
+
+      await AsyncStorage.multiSet([
+        [CACHE_BUOY, JSON.stringify(buoy)],
+        [CACHE_BUOY_TS, String(Date.now())],
+      ]);
+      return buoy;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export async function getCachedBuoyData(): Promise<{ data: BuoyData | null; ts: number | null }> {
+  const results = await AsyncStorage.multiGet([CACHE_BUOY, CACHE_BUOY_TS]);
+  const raw = results[0][1];
+  const tsRaw = results[1][1];
+  return {
+    data: raw ? (JSON.parse(raw) as BuoyData) : null,
+    ts: tsRaw ? parseInt(tsRaw, 10) : null,
+  };
 }
 
 export function wmoToCondition(code: number | undefined): 'Dry' | 'Muddy' | 'Icy' {

@@ -27,6 +27,7 @@ export interface SurfSpot {
   hypeCount: number;
   lastUpdated: string;
   swellDirection: string;
+  swellPeriod?: string;
   ripCurrentRisk: 'low' | 'medium' | 'high';
 }
 
@@ -54,8 +55,8 @@ export const SURF_SPOTS: SurfSpot[] = [
     tideDirection: 'rising',
     crowdLevel: 'moderate',
     rating: 'PUMPING',
-    hazards: ['rip_current', 'beach_patrol'],
-    hypeCount: 34,
+    hazards: [],
+    hypeCount: 0,
     lastUpdated: '8 min ago',
     swellDirection: 'S',
     ripCurrentRisk: 'high',
@@ -73,8 +74,8 @@ export const SURF_SPOTS: SurfSpot[] = [
     tideDirection: 'falling',
     crowdLevel: 'packed',
     rating: 'FAIR',
-    hazards: ['jellyfish', 'choppy'],
-    hypeCount: 21,
+    hazards: [],
+    hypeCount: 0,
     lastUpdated: '14 min ago',
     swellDirection: 'SSW',
     ripCurrentRisk: 'medium',
@@ -92,8 +93,8 @@ export const SURF_SPOTS: SurfSpot[] = [
     tideDirection: 'rising',
     crowdLevel: 'light',
     rating: 'POOR',
-    hazards: ['choppy', 'water_quality'],
-    hypeCount: 8,
+    hazards: [],
+    hypeCount: 0,
     lastUpdated: '22 min ago',
     swellDirection: 'SW',
     ripCurrentRisk: 'low',
@@ -111,8 +112,8 @@ export const SURF_SPOTS: SurfSpot[] = [
     tideDirection: 'falling',
     crowdLevel: 'moderate',
     rating: 'PUMPING',
-    hazards: ['rip_current'],
-    hypeCount: 67,
+    hazards: [],
+    hypeCount: 0,
     lastUpdated: '5 min ago',
     swellDirection: 'SE',
     ripCurrentRisk: 'high',
@@ -130,8 +131,8 @@ export const SURF_SPOTS: SurfSpot[] = [
     tideDirection: 'high',
     crowdLevel: 'light',
     rating: 'CLOSED',
-    hazards: ['beach_closed', 'shark'],
-    hypeCount: 2,
+    hazards: [],
+    hypeCount: 0,
     lastUpdated: '1 hr ago',
     swellDirection: 'S',
     ripCurrentRisk: 'medium',

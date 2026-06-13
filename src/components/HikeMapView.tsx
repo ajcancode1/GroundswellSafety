@@ -14,9 +14,19 @@ interface Props {
   onDropReport: (trailId: string) => void;
   focusTrailId?: string | null;
   onFocusHandled?: () => void;
+  onRefresh?: () => void;
+  refreshing?: boolean;
 }
 
-export default function HikeMapView({ trails, userReports, onDropReport, focusTrailId, onFocusHandled }: Props) {
+const isValidCoord = (lat: any, lng: any): boolean => {
+  return typeof lat === 'number' && typeof lng === 'number' &&
+    !isNaN(lat) && !isNaN(lng) &&
+    lat !== 0 && lng !== 0 &&
+    lat >= -90 && lat <= 90 &&
+    lng >= -180 && lng <= 180;
+};
+
+function HikeMapView({ trails, userReports, onDropReport, focusTrailId, onFocusHandled, onRefresh, refreshing }: Props) {
   const { user, sessionId } = useAuth();
   const { width } = useWindowDimensions();
   const [selectedTrail, setSelectedTrail] = useState<HikeTrail | null>(null);
@@ -25,26 +35,44 @@ export default function HikeMapView({ trails, userReports, onDropReport, focusTr
   const [hypeCounts, setHypeCounts] = useState<Record<string, number>>({});
   const [hypedTrails, setHypedTrails] = useState<Set<string>>(new Set());
 
-  const activeReports = userReports.filter(r => !isReportExpired(r));
+  const abortController = useRef(new AbortController());
+  const isMounted = useRef(true);
+  useEffect(() => {
+    return () => {
+      isMounted.current = false;
+      abortController.current.abort();
+    };
+  }, []);
+
+  const activeReports = userReports.filter(r =>
+    !isReportExpired(r) && isValidCoord(r.coordinate?.latitude, r.coordinate?.longitude)
+  );
 
   useEffect(() => {
+    const { signal } = abortController.current;
     async function loadCounts() {
       const results = await Promise.all(
         trails.map(t => getHypeCount(t.id, 'hike', true).then(count => ({ id: t.id, count }))),
       );
+      if (signal.aborted || !isMounted.current) return;
       const map: Record<string, number> = {};
       results.forEach(r => { map[r.id] = r.count; });
-      setHypeCounts(map);
+      requestAnimationFrame(() => { if (isMounted.current) setHypeCounts(map); });
     }
     loadCounts();
   }, [trails]);
 
   async function handleHype(trailId: string) {
     if (hypedTrails.has(trailId)) return;
-    setHypedTrails(prev => new Set(prev).add(trailId));
-    setHypeCounts(prev => ({ ...prev, [trailId]: (prev[trailId] ?? 0) + 1 }));
+    if (isMounted.current) requestAnimationFrame(() => {
+      if (!isMounted.current) return;
+      setHypedTrails(prev => new Set(prev).add(trailId));
+      setHypeCounts(prev => ({ ...prev, [trailId]: (prev[trailId] ?? 0) + 1 }));
+    });
     const newCount = await addHype(trailId, 'hike', user?.id ?? null, sessionId);
-    if (newCount > 0) setHypeCounts(prev => ({ ...prev, [trailId]: newCount }));
+    if (isMounted.current) requestAnimationFrame(() => {
+      if (isMounted.current && newCount > 0) setHypeCounts(prev => ({ ...prev, [trailId]: newCount }));
+    });
   }
 
   useEffect(() => {
@@ -55,6 +83,7 @@ export default function HikeMapView({ trails, userReports, onDropReport, focusTr
   }, [focusTrailId]); // eslint-disable-line react-hooks/exhaustive-deps
 
   function pushTrail(trail: HikeTrail) {
+    if (!isValidCoord(trail.coordinate?.latitude, trail.coordinate?.longitude)) return;
     setSelectedTrail(trail);
     slideAnim.setValue(width);
     Animated.spring(slideAnim, {
@@ -81,6 +110,8 @@ export default function HikeMapView({ trails, userReports, onDropReport, focusTr
         hypeCounts={hypeCounts}
         hypedTrails={hypedTrails}
         onHype={handleHype}
+        onRefresh={onRefresh}
+        refreshing={refreshing}
       />
       {selectedTrail && (
         <Animated.View
@@ -106,3 +137,5 @@ const styles = StyleSheet.create({
     overflow: 'hidden',
   },
 });
+
+export default React.memo(HikeMapView);

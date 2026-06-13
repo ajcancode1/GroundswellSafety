@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useCallback } from 'react';
+import React, { useEffect, useState, useCallback, useMemo, useRef } from 'react';
 import {
   View,
   Text,
@@ -9,6 +9,7 @@ import {
   ActivityIndicator,
   TouchableOpacity,
 } from 'react-native';
+import { useFocusEffect } from '@react-navigation/native';
 import { colors } from '../theme/colors';
 import {
   fetchAndCacheAlerts,
@@ -39,34 +40,71 @@ const CATEGORY_EMOJI: Record<LiveAlert['category'], string> = {
   safety: '🚨',
 };
 
+const TICK_ADVISORY: LiveAlert = {
+  id: 'tick-seasonal',
+  title: 'Tick Advisory — Peak Season Active',
+  body: 'Deer tick activity is at elevated levels across all Long Island parks and trails through October. Wear long sleeves, use insect repellent, and check for ticks after every hike.',
+  category: 'safety',
+  severity: 'moderate',
+  time: 'Seasonal',
+  source: 'Suffolk County DOH',
+  note: 'Seasonal advisory — active May through October',
+};
+
+function isTickSeason(): boolean {
+  const month = new Date().getMonth(); // 0=Jan … 11=Dec
+  return month >= 4 && month <= 9;     // May(4) through October(9)
+}
+
 export default function AlertsScreen() {
   const [alerts, setAlerts] = useState<LiveAlert[]>([]);
   const [loading, setLoading] = useState(true);
   const [lastFetchTs, setLastFetchTs] = useState<number | null>(null);
+  const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const abortController = useRef(new AbortController());
+
+  useEffect(() => {
+    return () => { abortController.current.abort(); };
+  }, []);
 
   const loadAlerts = useCallback(async () => {
+    const { signal } = abortController.current;
     setLoading(true);
     const { data: cached, ts } = await getCachedAlerts();
-    if (cached.length > 0) {
+    if (cached.length > 0 && !signal.aborted) {
       setAlerts(cached);
       setLastFetchTs(ts);
     }
     try {
-      const fresh = await fetchAndCacheAlerts();
-      setAlerts(fresh);
-      setLastFetchTs(Date.now());
+      const fresh = await fetchAndCacheAlerts(signal);
+      if (fresh.length > 0 && !signal.aborted) {
+        setAlerts(fresh);
+        setLastFetchTs(Date.now());
+      }
     } catch {
       // keep cached
     } finally {
-      setLoading(false);
+      if (!signal.aborted) setLoading(false);
     }
   }, []);
 
-  useEffect(() => {
-    loadAlerts();
-    const timer = setInterval(loadAlerts, ALERT_REFRESH_MS);
-    return () => clearInterval(timer);
-  }, [loadAlerts]);
+  useFocusEffect(
+    useCallback(() => {
+      loadAlerts();
+      intervalRef.current = setInterval(loadAlerts, ALERT_REFRESH_MS);
+      return () => {
+        if (intervalRef.current) {
+          clearInterval(intervalRef.current);
+          intervalRef.current = null;
+        }
+      };
+    }, [loadAlerts]),
+  );
+
+  const displayAlerts = useMemo(
+    () => (isTickSeason() ? [TICK_ADVISORY, ...alerts] : alerts),
+    [alerts],
+  );
 
   const updatedLabel = lastFetchTs ? `Updated ${formatElapsed(lastFetchTs)}` : 'Checking…';
 
@@ -77,15 +115,15 @@ export default function AlertsScreen() {
         <View style={styles.headerTop}>
           <Text style={styles.headerTitle}>Active Alerts</Text>
           <TouchableOpacity onPress={loadAlerts} style={styles.refreshBtn} activeOpacity={0.7}>
-            <Text style={styles.refreshIcon}>↻</Text>
+            {loading
+              ? <ActivityIndicator size="small" color={colors.accent} style={{ transform: [{ scale: 0.8 }] }} />
+              : <Text style={styles.refreshIcon}>↻</Text>
+            }
           </TouchableOpacity>
         </View>
         <View style={styles.headerSubRow}>
           <Text style={styles.headerSub}>Long Island, NY</Text>
-          {loading
-            ? <ActivityIndicator size="small" color={colors.accent} style={{ transform: [{ scale: 0.7 }] }} />
-            : <Text style={styles.headerSub}>{updatedLabel}</Text>
-          }
+          <Text style={styles.headerSub}>{updatedLabel}</Text>
         </View>
       </View>
 
@@ -94,17 +132,15 @@ export default function AlertsScreen() {
         contentContainerStyle={styles.content}
         showsVerticalScrollIndicator={false}
       >
-        {alerts.length === 0 && !loading && (
+        {displayAlerts.length === 0 && !loading && (
           <View style={styles.emptyState}>
             <Text style={styles.emptyEmoji}>✅</Text>
             <Text style={styles.emptyTitle}>No Active Alerts</Text>
-            <Text style={styles.emptySub}>
-              No active NOAA alerts for Long Island right now. Conditions look clear.
-            </Text>
+            <Text style={styles.emptySub}>Conditions look clear.</Text>
           </View>
         )}
 
-        {alerts.map((alert) => (
+        {displayAlerts.map((alert) => (
           <View
             key={alert.id}
             style={[
@@ -116,7 +152,9 @@ export default function AlertsScreen() {
             ]}
           >
             <View style={styles.alertHeader}>
-              <Text style={styles.alertEmoji}>{CATEGORY_EMOJI[alert.category]}</Text>
+              <Text style={styles.alertEmoji}>
+                {alert.id === 'tick-seasonal' ? '🦌' : CATEGORY_EMOJI[alert.category]}
+              </Text>
               <View style={styles.alertTitleBlock}>
                 <View style={styles.alertTitleRow}>
                   <Text style={styles.alertTitle}>{alert.title}</Text>
@@ -132,6 +170,9 @@ export default function AlertsScreen() {
             </View>
             {!!alert.body && (
               <Text style={styles.alertBody} numberOfLines={4}>{alert.body}</Text>
+            )}
+            {!!alert.note && (
+              <Text style={styles.alertNote}>{alert.note}</Text>
             )}
           </View>
         ))}
@@ -252,6 +293,13 @@ const styles = StyleSheet.create({
     fontSize: 13,
     fontFamily: 'DMSans_400Regular',
     lineHeight: 20,
+  },
+  alertNote: {
+    color: colors.textMuted,
+    fontSize: 11,
+    fontFamily: 'DMSans_400Regular',
+    fontStyle: 'italic',
+    marginTop: 8,
   },
   emptyState: {
     alignItems: 'center',

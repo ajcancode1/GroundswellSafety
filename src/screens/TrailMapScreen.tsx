@@ -16,12 +16,13 @@ import {
 import MapView, { Marker, Polyline } from 'react-native-maps';
 import type { Region as MapRegion } from 'react-native-maps';
 import * as Location from 'expo-location';
+import { useFocusEffect } from '@react-navigation/native';
 import { HikeTrail, HikeDifficulty, TrailCondition, HIKE_HAZARD_META } from '../data/hikeTrails';
 import { UserReport } from '../data/userReports';
 import { getExpiryMs } from '../utils/reportExpiry';
 import { colors } from '../theme/colors';
 import { useAuth } from '../context/AuthContext';
-import { getHypeCount, addHype, deleteReport } from '../lib/supabaseService';
+import { getHypeCount, addHype, deleteReport, normalizeReportForMap } from '../lib/supabaseService';
 
 const SHEET_HEIGHT = 420;
 const STRIP_HEIGHT = 72;
@@ -114,6 +115,14 @@ function formatETA(miles: number): string {
   return m === 0 ? `${h}h` : `${h}h ${m}m`;
 }
 
+const isValidCoord = (lat: any, lng: any): boolean => {
+  return typeof lat === 'number' && typeof lng === 'number' &&
+    !isNaN(lat) && !isNaN(lng) &&
+    lat !== 0 && lng !== 0 &&
+    lat >= -90 && lat <= 90 &&
+    lng >= -180 && lng <= 180;
+};
+
 function getBearing(lat1: number, lon1: number, lat2: number, lon2: number): number {
   const φ1 = (lat1 * Math.PI) / 180;
   const φ2 = (lat2 * Math.PI) / 180;
@@ -195,7 +204,7 @@ interface Props {
   onHype?: (trailId: string) => void;
 }
 
-export default function TrailMapScreen({ trail, userReports, onBack, onDropReport, externalHypeCount, onHype }: Props) {
+function TrailMapScreen({ trail, userReports, onBack, onDropReport, externalHypeCount, onHype }: Props) {
   const { user, sessionId } = useAuth();
   const mapRef = useRef<MapView>(null);
   const sheetAnim = useRef(new Animated.Value(SHEET_HEIGHT + 60)).current;
@@ -213,14 +222,19 @@ export default function TrailMapScreen({ trail, userReports, onBack, onDropRepor
   const [userLocation, setUserLocation] = useState<UserLoc | null>(null);
   const [navMode, setNavMode] = useState(false);
   const [navDistanceMi, setNavDistanceMi] = useState(0);
+  const navInitialZoomDone = useRef(false);
 
   const pulseScale = useRef(new Animated.Value(0.4)).current;
   const pulseOpacity = useRef(new Animated.Value(0.7)).current;
   const hazardPulse = useRef(new Animated.Value(1)).current;
+  const locationSubscription = useRef<Location.LocationSubscription | null>(null);
+  const [screenFocused, setScreenFocused] = useState(true);
 
   const trailRegion = useMemo<MapRegion>(() => {
+    const fallbackLat = isValidCoord(trail.coordinate?.latitude, trail.coordinate?.longitude) ? trail.coordinate.latitude : 40.73;
+    const fallbackLon = isValidCoord(trail.coordinate?.latitude, trail.coordinate?.longitude) ? trail.coordinate.longitude : -73.05;
     if (trail.path.length < 2) {
-      return { latitude: trail.coordinate.latitude, longitude: trail.coordinate.longitude, latitudeDelta: 0.05, longitudeDelta: 0.08 };
+      return { latitude: fallbackLat, longitude: fallbackLon, latitudeDelta: 0.05, longitudeDelta: 0.08 };
     }
     const lats = trail.path.map(p => p.latitude);
     const lons = trail.path.map(p => p.longitude);
@@ -239,22 +253,34 @@ export default function TrailMapScreen({ trail, userReports, onBack, onDropRepor
   }, [trail.id]);
 
   const arrows = useMemo(() => getArrowsAlongPath(trail.path, 0.4), [trail.id]);
-  const conditionColor = CONDITION_COLORS[trail.condition];
+  const validPath = useMemo(
+    () => trail.path.filter(p => isValidCoord(p.latitude, p.longitude)),
+    [trail.path],
+  );
+  const conditionColor = CONDITION_COLORS[trail.condition as TrailCondition] ?? '#1a9e75';
+  if (!CONDITION_COLORS[trail.condition as TrailCondition]) {
+    console.warn('SKIPPING INVALID MAP ITEM', 'trail-condition', trail.id, trail.condition);
+  }
 
   const trailReports = useMemo(
     () => [...userReports.filter((r) => r.spotId === trail.id), ...localReports]
-      .filter(r => !deletedIds.has(r.id)),
+      .filter(r => !deletedIds.has(r.id))
+      .map(r => normalizeReportForMap(r))
+      .filter((r): r is UserReport => r !== null),
     [userReports, trail.id, localReports, deletedIds],
   );
 
   const offsetTrailReports = useMemo(() => {
+    const validReports = trailReports.filter(r =>
+      isValidCoord(r.coordinate?.latitude, r.coordinate?.longitude)
+    );
     const groups = new Map<string, typeof trailReports>();
-    for (const r of trailReports) {
+    for (const r of validReports) {
       const key = `${r.coordinate.latitude.toFixed(4)},${r.coordinate.longitude.toFixed(4)}`;
       if (!groups.has(key)) groups.set(key, []);
       groups.get(key)!.push(r);
     }
-    return trailReports.map(r => {
+    return validReports.map(r => {
       const key = `${r.coordinate.latitude.toFixed(4)},${r.coordinate.longitude.toFixed(4)}`;
       const group = groups.get(key)!;
       return { report: r, coordinate: getOffsetCoordinate(r.coordinate, group.indexOf(r), group.length) };
@@ -282,6 +308,27 @@ export default function TrailMapScreen({ trail, userReports, onBack, onDropRepor
     }
     return best && bestDist < 2 ? { report: best, miles: bestDist } : null;
   }, [userLocation, trailReports]);
+
+  const totalDistMi = useMemo(() => Math.max(parseFloat(trail.distance) || 1, 0.01), [trail.distance]);
+
+  const navProgressPct = useMemo(() => {
+    if (!navMode || totalDistMi <= 0) return 0;
+    return Math.max(0, Math.min(100, Math.round((1 - navDistanceMi / totalDistMi) * 100)));
+  }, [navMode, navDistanceMi, totalDistMi]);
+
+  const isOnTrail = useMemo(() => {
+    if (!navMode || !userLocation) return true;
+    const FIFTY_M_MILES = 0.03107;
+    return trail.path.some(
+      pt => haversine(userLocation.latitude, userLocation.longitude, pt.latitude, pt.longitude) <= FIFTY_M_MILES,
+    );
+  }, [navMode, userLocation, trail.path]);
+
+  const elevNumFt = useMemo(() => parseInt(trail.elevation) || 0, [trail.elevation]);
+  const elevRemainingFt = useMemo(() => {
+    if (!navMode) return elevNumFt;
+    return Math.round(elevNumFt * Math.max(0, navDistanceMi / totalDistMi));
+  }, [navMode, navDistanceMi, totalDistMi, elevNumFt]);
 
   useEffect(() => {
     if (externalHypeCount == null) {
@@ -333,9 +380,16 @@ export default function TrailMapScreen({ trail, userReports, onBack, onDropRepor
     }
   }, [navMode]);
 
-  // User dot pulse
+  // User dot pulse — stop when screen loses focus
   useEffect(() => {
-    Animated.loop(
+    if (!screenFocused) {
+      pulseScale.stopAnimation();
+      pulseOpacity.stopAnimation();
+      return;
+    }
+    pulseScale.setValue(0.4);
+    pulseOpacity.setValue(0.7);
+    const anim = Animated.loop(
       Animated.parallel([
         Animated.sequence([
           Animated.timing(pulseScale, { toValue: 1, duration: 1400, useNativeDriver: true }),
@@ -346,8 +400,10 @@ export default function TrailMapScreen({ trail, userReports, onBack, onDropRepor
           Animated.timing(pulseOpacity, { toValue: 0.7, duration: 0, useNativeDriver: true }),
         ]),
       ]),
-    ).start();
-  }, []);
+    );
+    anim.start();
+    return () => { anim.stop(); };
+  }, [screenFocused, pulseScale, pulseOpacity]);
 
   // Hazard pulse in nav mode
   useEffect(() => {
@@ -364,14 +420,32 @@ export default function TrailMapScreen({ trail, userReports, onBack, onDropRepor
     }
   }, [navMode]);
 
-  // Location subscription
+  // Screen focus tracking — pause location when not focused
+  useFocusEffect(
+    useCallback(() => {
+      setScreenFocused(true);
+      return () => {
+        setScreenFocused(false);
+        if (locationSubscription.current) {
+          locationSubscription.current.remove();
+          locationSubscription.current = null;
+        }
+      };
+    }, []),
+  );
+
+  // Location subscription — respects focus state and nav mode
   useEffect(() => {
-    let sub: Location.LocationSubscription | null = null;
+    if (!screenFocused) return;
     let active = true;
     (async () => {
       const { status } = await Location.requestForegroundPermissionsAsync();
       if (!active || status !== 'granted') return;
-      sub = await Location.watchPositionAsync(
+      if (locationSubscription.current) {
+        locationSubscription.current.remove();
+        locationSubscription.current = null;
+      }
+      locationSubscription.current = await Location.watchPositionAsync(
         {
           accuracy: navMode ? Location.Accuracy.BestForNavigation : Location.Accuracy.Balanced,
           timeInterval: navMode ? 1000 : 3000,
@@ -387,27 +461,60 @@ export default function TrailMapScreen({ trail, userReports, onBack, onDropRepor
         },
       );
     })();
-    return () => { active = false; sub?.remove(); };
-  }, [navMode]);
+    return () => {
+      active = false;
+      if (locationSubscription.current) {
+        locationSubscription.current.remove();
+        locationSubscription.current = null;
+      }
+    };
+  }, [navMode, screenFocused]);
 
-  // Track camera to user heading in nav mode
+  // Track camera to user heading in nav mode; do overview zoom on first location update
   useEffect(() => {
     if (!navMode || !userLocation) return;
-    mapRef.current?.animateCamera(
-      {
-        center: { latitude: userLocation.latitude, longitude: userLocation.longitude },
-        heading: userLocation.heading,
-        zoom: 16,
-        altitude: 800,
-        pitch: 0,
-      },
-      { duration: 600 },
-    );
     setNavDistanceMi(calcRemainingDistance(userLocation.latitude, userLocation.longitude, trail.path));
+
+    if (!navInitialZoomDone.current) {
+      navInitialZoomDone.current = true;
+      // Zoom to show user + next 0.5 miles of trail ahead
+      const AHEAD_MILES = 0.5;
+      let nearestIdx = 0;
+      let nearestDist = Infinity;
+      for (let i = 0; i < trail.path.length; i++) {
+        const d = haversine(userLocation.latitude, userLocation.longitude, trail.path[i].latitude, trail.path[i].longitude);
+        if (d < nearestDist) { nearestDist = d; nearestIdx = i; }
+      }
+      const pts: { latitude: number; longitude: number }[] = [{ latitude: userLocation.latitude, longitude: userLocation.longitude }];
+      let acc = 0;
+      for (let i = nearestIdx; i < trail.path.length - 1; i++) {
+        pts.push(trail.path[i]);
+        const seg = haversine(trail.path[i].latitude, trail.path[i].longitude, trail.path[i + 1].latitude, trail.path[i + 1].longitude);
+        acc += seg;
+        if (acc >= AHEAD_MILES) { pts.push(trail.path[i + 1]); break; }
+      }
+      if (pts.length < 3) pts.push(...trail.path.slice(nearestIdx, Math.min(nearestIdx + 8, trail.path.length)));
+      const lats = pts.map(p => p.latitude);
+      const lons = pts.map(p => p.longitude);
+      const minLat = Math.min(...lats); const maxLat = Math.max(...lats);
+      const minLon = Math.min(...lons); const maxLon = Math.max(...lons);
+      mapRef.current?.animateToRegion({
+        latitude: (minLat + maxLat) / 2,
+        longitude: (minLon + maxLon) / 2,
+        latitudeDelta: Math.max((maxLat - minLat) * 1.5, 0.004),
+        longitudeDelta: Math.max((maxLon - minLon) * 1.5, 0.004),
+      }, 900);
+    } else {
+      mapRef.current?.animateCamera(
+        { center: { latitude: userLocation.latitude, longitude: userLocation.longitude }, heading: userLocation.heading, zoom: 16, altitude: 800, pitch: 0 },
+        { duration: 600 },
+      );
+    }
   }, [userLocation, navMode]);
 
   function startNav() {
     setNavDistanceMi(parseFloat(trail.distance) || 0);
+    navInitialZoomDone.current = false;
     setNavMode(true);
   }
 
@@ -418,7 +525,7 @@ export default function TrailMapScreen({ trail, userReports, onBack, onDropRepor
 
   function handleMapPress(e: { nativeEvent: { coordinate: { latitude: number; longitude: number } } }) {
     const coord = e.nativeEvent.coordinate;
-    if (placingMode === 'placing' && selectedHazard) {
+    if (placingMode === 'placing' && selectedHazard && isValidCoord(coord?.latitude, coord?.longitude)) {
       const now = Date.now();
       setLocalReports((prev) => [
         ...prev,
@@ -452,7 +559,7 @@ export default function TrailMapScreen({ trail, userReports, onBack, onDropRepor
   }
 
   function handleDeleteReport(report: UserReport) {
-    Alert.alert('Remove this report?', `${report.emoji} ${report.label}`, [
+    Alert.alert('Remove this report?', `${report.emoji ?? '📍'} ${report.label}`, [
       { text: 'Cancel', style: 'cancel' },
       {
         text: 'Remove',
@@ -482,26 +589,33 @@ export default function TrailMapScreen({ trail, userReports, onBack, onDropRepor
         showsScale={false}
         showsPointsOfInterest={false}
         showsBuildings={false}
+        removeClippedSubviews
+        maxZoomLevel={18}
         onPress={handleMapPress}
       >
         {/* Trail polyline */}
-        <Polyline
-          coordinates={trail.path}
-          strokeColor={conditionColor}
-          strokeWidth={5}
-          lineCap="round"
-          lineJoin="round"
-          lineDashPattern={[14, 6]}
-        />
+        {validPath.length >= 2 && (
+          <Polyline
+            coordinates={validPath}
+            strokeColor={conditionColor}
+            strokeWidth={5}
+            lineCap="round"
+            lineJoin="round"
+            lineDashPattern={[14, 6]}
+          />
+        )}
 
         {/* Direction arrows */}
-        {arrows.map((arrow, idx) => (
+        {arrows
+          .filter(a => isValidCoord(a.coordinate.latitude, a.coordinate.longitude) && isFinite(a.rotation))
+          .map((arrow, idx) => (
           <Marker
             key={`arrow-${idx}`}
             coordinate={arrow.coordinate}
+            title=""
             anchor={{ x: 0.5, y: 0.5 }}
             tracksViewChanges={false}
-            rotation={arrow.rotation}
+            rotation={isFinite(arrow.rotation) ? arrow.rotation : 0}
             flat
           >
             <View style={styles.arrowMarker}>
@@ -511,32 +625,42 @@ export default function TrailMapScreen({ trail, userReports, onBack, onDropRepor
         ))}
 
         {/* Hazard markers */}
-        {offsetTrailReports.map(({ report, coordinate }) => {
-          const isNearby = nearbyHazardIds.has(report.id);
-          return (
-            <Marker
-              key={report.id}
-              coordinate={coordinate}
-              tracksViewChanges={isNearby}
-              anchor={{ x: 0.5, y: 0.5 }}
-            >
-              {isNearby ? (
-                <Animated.View style={[styles.hazardMarkerNearby, { transform: [{ scale: hazardPulse }] }]}>
-                  <Text style={styles.hazardEmoji}>{report.emoji}</Text>
-                </Animated.View>
-              ) : (
-                <View style={styles.hazardMarker}>
-                  <Text style={styles.hazardEmoji}>{report.emoji}</Text>
-                </View>
-              )}
-            </Marker>
-          );
-        })}
+        {offsetTrailReports
+          .filter(({ report, coordinate }) => {
+            if (!report.id) { console.warn('SKIPPING INVALID REPORT MARKER', report); return false; }
+            if (!isValidCoord(coordinate?.latitude, coordinate?.longitude)) { console.warn('SKIPPING INVALID REPORT MARKER', report); return false; }
+            return true;
+          })
+          .map(({ report, coordinate }) => {
+            const isNearby = nearbyHazardIds.has(report.id);
+            const safeEmoji = String(report.emoji ?? '📍');
+            return (
+              <Marker
+                key={`hazard-${String(report.id)}`}
+                coordinate={coordinate}
+                title=""
+                tracksViewChanges={isNearby}
+                anchor={{ x: 0.5, y: 0.5 }}
+              >
+                {isNearby ? (
+                  <Animated.View style={[styles.hazardMarkerNearby, { transform: [{ scale: hazardPulse }] }]}>
+                    <Text style={styles.hazardEmoji}>{safeEmoji}</Text>
+                  </Animated.View>
+                ) : (
+                  <View style={styles.hazardMarker}>
+                    <Text style={styles.hazardEmoji}>{safeEmoji}</Text>
+                  </View>
+                )}
+              </Marker>
+            );
+          })
+        }
 
         {/* User location dot */}
-        {userLocation && (
+        {userLocation && isValidCoord(userLocation.latitude, userLocation.longitude) && (
           <Marker
             coordinate={{ latitude: userLocation.latitude, longitude: userLocation.longitude }}
+            title=""
             anchor={{ x: 0.5, y: 0.5 }}
             tracksViewChanges
           >
@@ -548,6 +672,7 @@ export default function TrailMapScreen({ trail, userReports, onBack, onDropRepor
                 ]}
               />
               <View style={styles.userLocDot} />
+              <View style={styles.userLocInner} />
             </View>
           </Marker>
         )}
@@ -575,39 +700,48 @@ export default function TrailMapScreen({ trail, userReports, onBack, onDropRepor
       {/* Nav mode — top banner */}
       {navMode && (
         <View style={styles.navBanner}>
-          <View style={styles.navBannerLeft}>
-            <Text style={styles.navTrailName} numberOfLines={1}>{trail.name}</Text>
-            <View style={styles.navStats}>
-              <Text style={styles.navStatText}>📏 {navDistanceMi.toFixed(1)} mi</Text>
-              <View style={styles.navStatDivider} />
-              <Text style={styles.navStatText}>⏱ ~{formatETA(navDistanceMi)}</Text>
+          <View style={styles.navBannerRow}>
+            <View style={styles.navBannerLeft}>
+              <Text style={styles.navTrailName} numberOfLines={1}>{trail.name}</Text>
+              <Text style={styles.navDistanceText}>{navDistanceMi.toFixed(1)} mi remaining</Text>
+              <Text style={styles.navEtaText}>~{formatETA(navDistanceMi)}</Text>
+            </View>
+            <View style={[styles.trailStatusBadge, { backgroundColor: isOnTrail ? '#1a9e75' : '#e03b2f' }]}>
+              <Text style={styles.trailStatusText}>{isOnTrail ? 'ON TRAIL' : 'OFF TRAIL'}</Text>
             </View>
           </View>
-          <TouchableOpacity style={styles.endNavBtn} onPress={endNav} activeOpacity={0.85}>
-            <Text style={styles.endNavText}>End Nav</Text>
-          </TouchableOpacity>
+          <View style={styles.progressBarTrack}>
+            <View style={[styles.progressBarFill, { width: `${navProgressPct}%` as any }]} />
+          </View>
         </View>
       )}
 
-      {/* Nav mode — bottom bar */}
+      {/* Nav mode — bottom container (info bar + end button) */}
       {navMode && (
-        <View style={styles.navBottomBar}>
-          <View style={styles.navBarItem}>
-            <Text style={styles.navBarLabel}>CONDITION</Text>
-            <Text style={[styles.navBarValue, { color: conditionColor }]}>🌿 {trail.condition}</Text>
+        <View style={styles.navBottomContainer}>
+          <View style={styles.navBottomBar}>
+            <View style={styles.navBarItem}>
+              <Text style={styles.navBarLabel}>CONDITION</Text>
+              <Text style={[styles.navBarValue, { color: conditionColor }]}>
+                {trail.condition === 'Dry' ? '🌿' : trail.condition === 'Muddy' ? '💧' : '🧊'} {trail.condition}
+              </Text>
+            </View>
+            <View style={styles.navBarDivider} />
+            <View style={styles.navBarItem}>
+              <Text style={styles.navBarLabel}>NEXT HAZARD</Text>
+              <Text style={styles.navBarValue} numberOfLines={1}>
+                {nearestHazard ? `${String(nearestHazard.report.emoji ?? '📍')} ${String(nearestHazard.report.label ?? '')}` : 'Clear ahead ✓'}
+              </Text>
+            </View>
+            <View style={styles.navBarDivider} />
+            <View style={styles.navBarItem}>
+              <Text style={styles.navBarLabel}>ELEV. GAIN</Text>
+              <Text style={styles.navBarValue}>⛰ {elevRemainingFt} ft left</Text>
+            </View>
           </View>
-          <View style={styles.navBarDivider} />
-          <View style={styles.navBarItem}>
-            <Text style={styles.navBarLabel}>NEXT HAZARD</Text>
-            <Text style={styles.navBarValue}>
-              {nearestHazard ? `${nearestHazard.report.emoji} ${nearestHazard.report.label}` : '✅ Clear ahead'}
-            </Text>
-          </View>
-          <View style={styles.navBarDivider} />
-          <View style={styles.navBarItem}>
-            <Text style={styles.navBarLabel}>ELEVATION</Text>
-            <Text style={styles.navBarValue}>⛰️ {trail.elevation}</Text>
-          </View>
+          <TouchableOpacity style={styles.endNavBtn} onPress={endNav} activeOpacity={0.85}>
+            <Text style={styles.endNavText}>■  End Navigation</Text>
+          </TouchableOpacity>
         </View>
       )}
 
@@ -623,7 +757,7 @@ export default function TrailMapScreen({ trail, userReports, onBack, onDropRepor
               <Text style={styles.sheetMeta}>{trail.location} · {trail.lastUpdated}</Text>
             </View>
             <View style={styles.sheetHeaderRight}>
-              <View style={[styles.diffBadge, { backgroundColor: DIFFICULTY_COLORS[trail.difficulty] }]}>
+              <View style={[styles.diffBadge, { backgroundColor: DIFFICULTY_COLORS[trail.difficulty as HikeDifficulty] ?? '#5a6a7e' }]}>
                 <Text style={styles.diffBadgeText}>{trail.difficulty.toUpperCase()}</Text>
               </View>
               <Text style={styles.expandChevron}>{sheetExpanded ? '▼' : '▲'}</Text>
@@ -777,25 +911,37 @@ const styles = StyleSheet.create({
   hazardEmoji: { fontSize: 20 },
 
   userLocWrap: {
-    width: 36,
-    height: 36,
+    width: 56,
+    height: 56,
     alignItems: 'center',
     justifyContent: 'center',
   },
   userLocPulse: {
     position: 'absolute',
-    width: 36,
-    height: 36,
-    borderRadius: 18,
-    backgroundColor: 'rgba(59,130,246,0.35)',
+    width: 56,
+    height: 56,
+    borderRadius: 28,
+    backgroundColor: 'rgba(59,130,246,0.28)',
   },
   userLocDot: {
-    width: 13,
-    height: 13,
-    borderRadius: 6.5,
+    width: 24,
+    height: 24,
+    borderRadius: 12,
     backgroundColor: '#3b82f6',
-    borderWidth: 2.5,
+    borderWidth: 3,
     borderColor: '#fff',
+    shadowColor: '#3b82f6',
+    shadowOffset: { width: 0, height: 0 },
+    shadowOpacity: 0.8,
+    shadowRadius: 6,
+    elevation: 8,
+  },
+  userLocInner: {
+    position: 'absolute',
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+    backgroundColor: '#fff',
   },
 
   backBtn: {
@@ -861,70 +1007,81 @@ const styles = StyleSheet.create({
     top: 0,
     left: 0,
     right: 0,
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: 'rgba(7,19,32,0.96)',
+    backgroundColor: '#0a1628',
     paddingHorizontal: 16,
-    paddingVertical: 14,
-    borderBottomWidth: 1,
-    borderBottomColor: colors.border,
+    paddingTop: 52,
+    paddingBottom: 0,
     shadowColor: '#000',
     shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.5,
-    shadowRadius: 8,
-    elevation: 14,
+    shadowOpacity: 0.6,
+    shadowRadius: 10,
+    elevation: 16,
+  },
+  navBannerRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingBottom: 10,
   },
   navBannerLeft: { flex: 1 },
   navTrailName: {
-    color: colors.text,
-    fontSize: 16,
+    color: colors.textSecondary,
+    fontSize: 12,
+    fontFamily: 'DMSans_500Medium',
+    marginBottom: 2,
+    letterSpacing: 0.3,
+  },
+  navDistanceText: {
+    color: '#22c896',
+    fontSize: 26,
     fontFamily: 'Syne_700Bold',
-    marginBottom: 4,
+    lineHeight: 30,
+    marginBottom: 2,
   },
-  navStats: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
+  navEtaText: {
+    color: colors.text,
+    fontSize: 14,
+    fontFamily: 'DMSans_500Medium',
   },
-  navStatText: {
-    color: colors.accentLight,
-    fontSize: 13,
-    fontFamily: 'DMSans_700Bold',
-  },
-  navStatDivider: {
-    width: 1,
-    height: 14,
-    backgroundColor: colors.border,
-  },
-  endNavBtn: {
-    backgroundColor: '#c0392b',
-    paddingHorizontal: 16,
-    paddingVertical: 9,
-    borderRadius: 10,
+  trailStatusBadge: {
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 8,
     marginLeft: 12,
   },
-  endNavText: {
+  trailStatusText: {
     color: '#fff',
-    fontSize: 13,
+    fontSize: 11,
     fontFamily: 'DMSans_700Bold',
+    letterSpacing: 0.6,
+  },
+  progressBarTrack: {
+    height: 4,
+    backgroundColor: colors.border,
+  },
+  progressBarFill: {
+    height: 4,
+    backgroundColor: '#1a9e75',
+    borderRadius: 2,
   },
 
-  navBottomBar: {
+  navBottomContainer: {
     position: 'absolute',
     bottom: 0,
     left: 0,
     right: 0,
-    flexDirection: 'row',
-    backgroundColor: 'rgba(7,19,32,0.96)',
+    backgroundColor: '#0a1628',
     borderTopWidth: 1,
     borderTopColor: colors.border,
-    paddingVertical: 12,
+  },
+  navBottomBar: {
+    flexDirection: 'row',
+    paddingVertical: 14,
     paddingHorizontal: 6,
   },
   navBarItem: {
     flex: 1,
     alignItems: 'center',
-    gap: 3,
+    gap: 4,
   },
   navBarLabel: {
     color: colors.textMuted,
@@ -942,6 +1099,27 @@ const styles = StyleSheet.create({
     width: 1,
     backgroundColor: colors.border,
     marginVertical: 4,
+  },
+  endNavBtn: {
+    backgroundColor: '#c0392b',
+    marginHorizontal: 16,
+    marginBottom: 28,
+    paddingVertical: 16,
+    borderRadius: 14,
+    alignItems: 'center',
+    borderWidth: 1,
+    borderColor: '#e74c3c',
+    shadowColor: '#c0392b',
+    shadowOffset: { width: 0, height: 4 },
+    shadowOpacity: 0.5,
+    shadowRadius: 10,
+    elevation: 8,
+  },
+  endNavText: {
+    color: '#fff',
+    fontSize: 16,
+    fontFamily: 'DMSans_700Bold',
+    letterSpacing: 0.5,
   },
 
   // ── Bottom sheet ──
@@ -1201,3 +1379,5 @@ const styles = StyleSheet.create({
     fontFamily: 'DMSans_500Medium',
   },
 });
+
+export default React.memo(TrailMapScreen);

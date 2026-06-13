@@ -7,6 +7,7 @@ import {
   FlatList,
   TextInput,
   ScrollView,
+  RefreshControl,
 } from 'react-native';
 import { HikeTrail, HikeDifficulty, TrailCondition } from '../data/hikeTrails';
 import { colors } from '../theme/colors';
@@ -17,6 +18,8 @@ interface Props {
   hypeCounts?: Record<string, number>;
   hypedTrails?: Set<string>;
   onHype?: (trailId: string) => void;
+  onRefresh?: () => void;
+  refreshing?: boolean;
 }
 
 const DIFFICULTY_COLORS: Record<HikeDifficulty, string> = {
@@ -37,7 +40,7 @@ type CondFilter = 'All' | TrailCondition;
 const DIFF_FILTERS: DiffFilter[] = ['All', 'Easy', 'Moderate', 'Hard'];
 const COND_FILTERS: CondFilter[] = ['All', 'Dry', 'Muddy', 'Icy'];
 
-export default function TrailListScreen({ trails, onSelectTrail, hypeCounts, hypedTrails, onHype }: Props) {
+export default function TrailListScreen({ trails, onSelectTrail, hypeCounts, hypedTrails, onHype, onRefresh, refreshing }: Props) {
   const [search, setSearch] = useState('');
   const [diffFilter, setDiffFilter] = useState<DiffFilter>('All');
   const [condFilter, setCondFilter] = useState<CondFilter>('All');
@@ -168,6 +171,16 @@ export default function TrailListScreen({ trails, onSelectTrail, hypeCounts, hyp
         renderItem={renderRow}
         contentContainerStyle={styles.listContent}
         showsVerticalScrollIndicator={false}
+        refreshControl={
+          onRefresh ? (
+            <RefreshControl
+              refreshing={refreshing ?? false}
+              onRefresh={onRefresh}
+              tintColor={colors.accent}
+              colors={[colors.accent]}
+            />
+          ) : undefined
+        }
         ListEmptyComponent={
           <View style={styles.empty}>
             <Text style={styles.emptyText}>No trails match your filters.</Text>

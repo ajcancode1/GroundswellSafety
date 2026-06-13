@@ -33,10 +33,10 @@ const HAZARD_DISPLAY: Record<string, { emoji: string; label: string }> = {
 function dbRowToUserReport(row: Record<string, unknown>): UserReport {
   const hazardKey = String(row.report_type ?? row.hazard_key ?? 'general');
   const display = HAZARD_DISPLAY[hazardKey] ?? { emoji: '📍', label: hazardKey };
-  const createdAt = new Date(String(row.created_at)).getTime();
-  const expiresAt = row.expires_at
-    ? new Date(String(row.expires_at)).getTime()
-    : createdAt + getExpiryMs(hazardKey);
+  const rawCreatedAt = new Date(String(row.created_at)).getTime();
+  const createdAt = isFinite(rawCreatedAt) ? rawCreatedAt : Date.now();
+  const rawExpiresAt = row.expires_at ? new Date(String(row.expires_at)).getTime() : NaN;
+  const expiresAt = isFinite(rawExpiresAt) ? rawExpiresAt : createdAt + getExpiryMs(hazardKey);
   const confirmCount = Number(row.confirmation_count ?? 0);
   const source: ReportSource = confirmCount >= 2 ? 'confirmed' : 'community';
 
@@ -60,6 +60,67 @@ function dbRowToUserReport(row: Record<string, unknown>): UserReport {
     sessionId: row.session_id ? String(row.session_id) : undefined,
     userId: row.user_id ? String(row.user_id) : undefined,
   };
+}
+
+const isValidCoordNum = (lat: unknown, lng: unknown): boolean =>
+  typeof lat === 'number' && typeof lng === 'number' &&
+  isFinite(lat) && isFinite(lng) &&
+  lat !== 0 && lng !== 0 &&
+  lat >= -90 && lat <= 90 &&
+  lng >= -180 && lng <= 180;
+
+export function normalizeReportForMap(report: unknown): UserReport | null {
+  if (!report || typeof report !== 'object') return null;
+  const r = report as Record<string, unknown>;
+
+  const id = r.id != null ? String(r.id) : '';
+  if (!id) {
+    console.warn('[normalizeReportForMap] SKIP missing id', r);
+    return null;
+  }
+
+  // Accept coordinate shapes: { coordinate: { latitude, longitude } }, { latitude, longitude }, { lat, lng }
+  const coordObj = (r.coordinate && typeof r.coordinate === 'object') ? r.coordinate as Record<string, unknown> : null;
+  const rawLat = coordObj?.latitude ?? r.latitude ?? r.lat;
+  const rawLng = coordObj?.longitude ?? r.longitude ?? r.lng;
+  const latitude = typeof rawLat === 'number' ? rawLat : undefined;
+  const longitude = typeof rawLng === 'number' ? rawLng : undefined;
+
+  if (!isValidCoordNum(latitude, longitude)) {
+    console.warn('[normalizeReportForMap] SKIP invalid coordinates', id, latitude, longitude);
+    return null;
+  }
+
+  const hazardKey = String(r.hazardKey ?? r.hazard_key ?? r.report_type ?? 'general');
+  const display = HAZARD_DISPLAY[hazardKey] ?? { emoji: '📍', label: hazardKey };
+  const rawType = String(r.type ?? r.spot_type ?? 'surf');
+  const safeType: 'surf' | 'hike' = rawType === 'hike' ? 'hike' : 'surf';
+  const rawSource = r.source;
+  const safeSource: ReportSource =
+    rawSource === 'official' || rawSource === 'confirmed' ? rawSource : 'community';
+  const rawCreatedAt = typeof r.createdAt === 'number' ? r.createdAt : NaN;
+  const createdAt = isFinite(rawCreatedAt) ? rawCreatedAt : Date.now();
+  const rawExpiresAt = typeof r.expiresAt === 'number' ? r.expiresAt : NaN;
+  const expiresAt = isFinite(rawExpiresAt) ? rawExpiresAt : createdAt + getExpiryMs(hazardKey);
+
+  const normalized: UserReport = {
+    id,
+    spotId: String(r.spotId ?? r.spot_id ?? ''),
+    type: safeType,
+    emoji: String(r.emoji ?? display.emoji),
+    label: String(r.label ?? display.label),
+    hazardKey,
+    coordinate: { latitude: latitude as number, longitude: longitude as number },
+    timestamp: String(r.timestamp ?? 'recently'),
+    createdAt,
+    expiresAt,
+    source: safeSource,
+    note: r.note != null ? String(r.note) : undefined,
+    confirmationCount: typeof r.confirmationCount === 'number' ? r.confirmationCount : 0,
+    sessionId: r.sessionId != null ? String(r.sessionId) : undefined,
+    userId: r.userId != null ? String(r.userId) : undefined,
+  };
+  return normalized;
 }
 
 export async function getHypeCount(spotId: string, spotType: 'surf' | 'hike', silent = false): Promise<number> {
@@ -105,9 +166,17 @@ export interface ReportPayload {
   sessionId?: string;
 }
 
+const EMOJI_MAP: Record<string, string> = {
+  shark: '🦈', rip_current: '🌀', jellyfish: '🪼', water_quality: '🦠',
+  beach_closed: '🚫', beach_patrol: '⚠️', choppy: '🌬️', deer_ticks: '🦌',
+  snake: '🐍', wet_trail: '🌧️', icy_path: '🧊', lightning: '⚡',
+  fire_risk: '🔥', high_wind: '🌬️', crowded: '👥', parking_full: '🅿️',
+  general: '📍',
+};
+
 export async function submitReport(payload: ReportPayload): Promise<boolean> {
   const expiresAt = new Date(Date.now() + getExpiryMs(payload.hazardKey)).toISOString();
-  const emoji = HAZARD_DISPLAY[payload.hazardKey]?.emoji ?? '📍';
+  const emoji = EMOJI_MAP[payload.hazardKey] ?? HAZARD_DISPLAY[payload.hazardKey]?.emoji ?? '📍';
   const row = {
     spot_id: payload.spotId,
     spot_type: payload.spotType,
@@ -120,11 +189,15 @@ export async function submitReport(payload: ReportPayload): Promise<boolean> {
     session_id: payload.sessionId ?? null,
     expires_at: expiresAt,
   };
-  console.log('[supabaseService] submitReport request:', JSON.stringify(row));
+  console.log('[supabaseService] REPORT SUBMIT PAYLOAD', JSON.stringify(row));
   try {
-    const result = await supabase.from('user_reports').insert(row);
-    console.log('[supabaseService] submitReport response:', JSON.stringify(result));
-    if (result.error) { showError('submitReport', result.error); return false; }
+    const { data, error } = await supabase.from('user_reports').insert(row).select('*').single();
+    console.log('[supabaseService] SUPABASE REPORT RESPONSE', JSON.stringify({ data, error }));
+    if (error) { showError('submitReport', error); return false; }
+    if (data) {
+      const normalized = normalizeReportForMap(dbRowToUserReport(data as Record<string, unknown>));
+      console.log('[supabaseService] NORMALIZED REPORT FOR MAP (insert result)', JSON.stringify(normalized));
+    }
     return true;
   } catch (e) { showError('submitReport (exception)', e); return false; }
 }

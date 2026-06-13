@@ -1,7 +1,7 @@
 // Mapbox token: see src/lib/config.ts — MAPBOX_TOKEN / MAPBOX_DARK_STYLE
 // Full Mapbox integration (mapbox://styles/mapbox/dark-v11) requires @rnmapbox/maps + native build.
 // The dark ocean style below approximates dark-v11 using react-native-maps custom styling.
-import React, { useRef, useState, useEffect, useMemo } from 'react';
+import React, { useRef, useState, useEffect, useMemo, useCallback } from 'react';
 import {
   View,
   Text,
@@ -10,7 +10,10 @@ import {
   ScrollView,
   Animated,
   Alert,
+  RefreshControl,
 } from 'react-native';
+import { useFocusEffect } from '@react-navigation/native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import MapView, { Marker, Polyline, Region } from 'react-native-maps';
 import * as Location from 'expo-location';
 import { SurfSpot, SurfRating, HAZARD_META } from '../data/surfSpots';
@@ -19,7 +22,7 @@ import { isReportExpired } from '../utils/reportExpiry';
 import { formatTimeUntilExpiry, getTimeUntilExpiry } from '../utils/reportExpiry';
 import { colors } from '../theme/colors';
 import { useAuth } from '../context/AuthContext';
-import { getHypeCount, addHype, deleteReport } from '../lib/supabaseService';
+import { getHypeCount, addHype, deleteReport, normalizeReportForMap } from '../lib/supabaseService';
 
 const OCEAN_MAP_STYLE = [
   { elementType: 'geometry', stylers: [{ color: '#0d1b2a' }] },
@@ -60,6 +63,52 @@ const INITIAL_REGION: Region = {
 
 const CLUSTER_THRESHOLD = 0.3;
 
+const isValidCoord = (lat: any, lng: any): boolean => {
+  return typeof lat === 'number' && typeof lng === 'number' &&
+    !isNaN(lat) && !isNaN(lng) &&
+    lat !== 0 && lng !== 0 &&
+    lat >= -90 && lat <= 90 &&
+    lng >= -180 && lng <= 180;
+};
+
+function normalizeSurfSpotForMap(spot: SurfSpot | null | undefined): SurfSpot | null {
+  if (!spot) return null;
+  const id = spot.id != null ? String(spot.id) : '';
+  if (!id) {
+    console.warn('[normalizeSurfSpotForMap] SKIP missing id', spot);
+    return null;
+  }
+  if (!isValidCoord(spot.coordinate?.latitude, spot.coordinate?.longitude)) {
+    console.warn('[normalizeSurfSpotForMap] SKIP invalid coordinates', id);
+    return null;
+  }
+  const validRatings: SurfRating[] = ['PUMPING', 'FAIR', 'POOR', 'CLOSED'];
+  const validTideDir = ['rising', 'falling', 'high', 'low'] as const;
+  const validCrowdLevel = ['light', 'moderate', 'packed'] as const;
+  const validRipRisk = ['low', 'medium', 'high'] as const;
+  return {
+    ...spot,
+    id,
+    name: spot.name != null ? String(spot.name) : 'Surf spot',
+    location: spot.location != null ? String(spot.location) : '',
+    waveHeight: spot.waveHeight != null ? String(spot.waveHeight) : '—',
+    windSpeed: spot.windSpeed != null ? String(spot.windSpeed) : '—',
+    windDirection: spot.windDirection != null ? String(spot.windDirection) : '—',
+    waterTemp: spot.waterTemp != null ? String(spot.waterTemp) : '—',
+    tide: spot.tide != null ? String(spot.tide) : '—',
+    tideDirection: validTideDir.includes(spot.tideDirection as any) ? spot.tideDirection : 'low',
+    crowdLevel: validCrowdLevel.includes(spot.crowdLevel as any) ? spot.crowdLevel : 'light',
+    ripCurrentRisk: validRipRisk.includes(spot.ripCurrentRisk as any) ? spot.ripCurrentRisk : 'low',
+    rating: validRatings.includes(spot.rating) ? spot.rating : 'POOR',
+    lastUpdated: spot.lastUpdated != null ? String(spot.lastUpdated) : '',
+    hypeCount: typeof spot.hypeCount === 'number' ? spot.hypeCount : 0,
+    coordinate: {
+      latitude: spot.coordinate.latitude,
+      longitude: spot.coordinate.longitude,
+    },
+  };
+}
+
 const SWELL_POSITIONS = [
   { latitude: 40.44, longitude: -73.65 },
   { latitude: 40.47, longitude: -72.82 },
@@ -71,6 +120,20 @@ const COMPASS_ARROW: Record<string, string> = {
   NE: '↙', NW: '↘', SE: '↖', SW: '↗',
   SSW: '↗', SSE: '↖', WSW: '↗', ESE: '↖', WNW: '↘', ENE: '↙',
 };
+
+// When true: report markers use custom emoji child views (stable, tracksViewChanges=false).
+// When false: falls back to native default pin with title/description.
+const USE_SAFE_SURF_REPORT_MARKERS = true;
+
+// EMERGENCY FLAG (master) — when true, EVERY Marker in SurfMapView renders native-only (no custom children).
+// Covers spot markers, report/hazard markers, swell arrows, and user location.
+// Eliminates all RCTLegacyViewManagerInteropComponentView finalizeUpdates crashes.
+// Set to false to restore custom marker rendering (use EMERGENCY_NATIVE_SURF_SPOT_MARKERS_ONLY for finer control).
+const EMERGENCY_NATIVE_SURF_MAP_ONLY = true;
+
+// Granular flag — when true (and EMERGENCY_NATIVE_SURF_MAP_ONLY is false), only surf spot markers
+// use native-only pins. Other markers (reports, swell, user location) render normally.
+const EMERGENCY_NATIVE_SURF_SPOT_MARKERS_ONLY = true;
 
 const CARD_WIDTH = 158;
 const CARD_GAP = 10;
@@ -118,10 +181,13 @@ interface Props {
   onConfirmReport?: (reportId: string) => void;
   focusSpotId?: string | null;
   onFocusHandled?: () => void;
+  onRefresh?: () => void;
+  refreshing?: boolean;
 }
 
-export default function SurfMapView({ spots, userReports, onDropReport, onConfirmReport, focusSpotId, onFocusHandled }: Props) {
+function SurfMapView({ spots, userReports, onDropReport, onConfirmReport, focusSpotId, onFocusHandled, onRefresh, refreshing }: Props) {
   const { user, sessionId } = useAuth();
+  const insets = useSafeAreaInsets();
   const mapRef = useRef<MapView>(null);
   const cardScrollRef = useRef<ScrollView>(null);
 
@@ -142,79 +208,123 @@ export default function SurfMapView({ spots, userReports, onDropReport, onConfir
 
   const pulseScale = useRef(new Animated.Value(0.4)).current;
   const pulseOpacity = useRef(new Animated.Value(0.7)).current;
+  const abortController = useRef(new AbortController());
+  const isMounted = useRef(true);
+  const [mapReady, setMapReady] = useState(false);
 
   useEffect(() => {
-    Animated.loop(
-      Animated.parallel([
-        Animated.sequence([
-          Animated.timing(pulseScale, { toValue: 1, duration: 1400, useNativeDriver: true }),
-          Animated.timing(pulseScale, { toValue: 0.4, duration: 0, useNativeDriver: true }),
-        ]),
-        Animated.sequence([
-          Animated.timing(pulseOpacity, { toValue: 0, duration: 1400, useNativeDriver: true }),
-          Animated.timing(pulseOpacity, { toValue: 0.7, duration: 0, useNativeDriver: true }),
-        ]),
-      ]),
-    ).start();
+    const t = setTimeout(() => {
+      if (isMounted.current) setMapReady(true);
+    }, 3000);
+    return () => {
+      clearTimeout(t);
+      isMounted.current = false;
+      abortController.current.abort();
+    };
+  }, []);
 
+  useEffect(() => {
     (async () => {
       const { status } = await Location.requestForegroundPermissionsAsync();
       if (status === 'granted') {
         const loc = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced });
-        setUserLocation({ latitude: loc.coords.latitude, longitude: loc.coords.longitude });
+        if (!abortController.current.signal.aborted && isMounted.current) {
+          requestAnimationFrame(() => {
+            if (isMounted.current) setUserLocation({ latitude: loc.coords.latitude, longitude: loc.coords.longitude });
+          });
+        }
       }
     })();
   }, []);
 
+  useFocusEffect(
+    useCallback(() => {
+      pulseScale.setValue(0.4);
+      pulseOpacity.setValue(0.7);
+      const anim = Animated.loop(
+        Animated.parallel([
+          Animated.sequence([
+            Animated.timing(pulseScale, { toValue: 1, duration: 1400, useNativeDriver: true }),
+            Animated.timing(pulseScale, { toValue: 0.4, duration: 0, useNativeDriver: true }),
+          ]),
+          Animated.sequence([
+            Animated.timing(pulseOpacity, { toValue: 0, duration: 1400, useNativeDriver: true }),
+            Animated.timing(pulseOpacity, { toValue: 0.7, duration: 0, useNativeDriver: true }),
+          ]),
+        ]),
+      );
+      anim.start();
+      return () => {
+        anim.stop();
+        pulseScale.stopAnimation();
+        pulseOpacity.stopAnimation();
+      };
+    }, [pulseScale, pulseOpacity]),
+  );
+
   // Load real hype counts for all spots on mount
   useEffect(() => {
+    const { signal } = abortController.current;
     async function loadHypeCounts() {
       const results = await Promise.all(
         spots.map(s => getHypeCount(s.id, 'surf').then(count => ({ id: s.id, count }))),
       );
+      if (signal.aborted || !isMounted.current) return;
       const map: Record<string, number> = {};
       results.forEach(r => { map[r.id] = r.count; });
-      setHypeCounts(map);
+      requestAnimationFrame(() => { if (isMounted.current) setHypeCounts(map); });
     }
     loadHypeCounts();
   }, [spots]);
 
   async function handleHype(spotId: string) {
     if (hypedSpots.has(spotId)) return;
-    // Optimistic update
-    setHypedSpots(prev => new Set(prev).add(spotId));
-    setHypeCounts(prev => ({ ...prev, [spotId]: (prev[spotId] ?? 0) + 1 }));
+    if (isMounted.current) requestAnimationFrame(() => {
+      if (!isMounted.current) return;
+      setHypedSpots(prev => new Set(prev).add(spotId));
+      setHypeCounts(prev => ({ ...prev, [spotId]: (prev[spotId] ?? 0) + 1 }));
+    });
     const newCount = await addHype(spotId, 'surf', user?.id ?? null, sessionId);
-    if (newCount > 0) setHypeCounts(prev => ({ ...prev, [spotId]: newCount }));
+    if (isMounted.current) requestAnimationFrame(() => {
+      if (isMounted.current && newCount > 0) setHypeCounts(prev => ({ ...prev, [spotId]: newCount }));
+    });
   }
 
   const activeReports = useMemo(
-    () => userReports.filter(r => !isReportExpired(r) && !deletedIds.has(r.id)),
+    () => userReports
+      .map(r => normalizeReportForMap(r))
+      .filter((r): r is UserReport => r !== null)
+      .filter(r => !isReportExpired(r) && !deletedIds.has(r.id)),
     [userReports, deletedIds],
   );
 
   function handleDeleteReport(report: (typeof activeReports)[0]) {
-    Alert.alert('Remove this report?', `${report.emoji} ${report.label}`, [
+    Alert.alert('Remove this report?', `${report.emoji ?? '📍'} ${report.label}`, [
       { text: 'Cancel', style: 'cancel' },
       {
         text: 'Remove',
         style: 'destructive',
         onPress: async () => {
           const ok = await deleteReport(report.id, sessionId, user?.id ?? null);
-          if (ok) setDeletedIds(prev => new Set([...prev, report.id]));
+          if (isMounted.current) requestAnimationFrame(() => {
+            if (isMounted.current && ok) setDeletedIds(prev => new Set([...prev, report.id]));
+          });
         },
       },
     ]);
   }
 
   const offsetReports = useMemo(() => {
+    const validReports = activeReports.filter(r =>
+      isValidCoord(r.coordinate?.latitude, r.coordinate?.longitude)
+    );
     const groups = new Map<string, UserReport[]>();
-    for (const r of activeReports) {
+    for (const r of validReports) {
       const key = `${r.coordinate.latitude.toFixed(4)},${r.coordinate.longitude.toFixed(4)}`;
       if (!groups.has(key)) groups.set(key, []);
       groups.get(key)!.push(r);
     }
-    return activeReports.map(r => {
+    return validReports.map(r => {
       const key = `${r.coordinate.latitude.toFixed(4)},${r.coordinate.longitude.toFixed(4)}`;
       const group = groups.get(key)!;
       return { report: r, coordinate: getOffsetCoordinate(r.coordinate, group.indexOf(r), group.length) };
@@ -225,14 +335,19 @@ export default function SurfMapView({ spots, userReports, onDropReport, onConfir
     if (!focusSpotId) return;
     const idx = spots.findIndex(s => s.id === focusSpotId);
     if (idx < 0) return;
-    const spot = spots[idx];
-    setSelectedSpot(spot);
+    const safeSpot = normalizeSurfSpotForMap(spots[idx]);
+    if (!safeSpot) {
+      console.warn('[SurfMapView] SKIP invalid focusSpotId', focusSpotId);
+      onFocusHandled?.();
+      return;
+    }
     setDrawerTab('spots');
     mapRef.current?.animateToRegion(
-      { latitude: spot.coordinate.latitude, longitude: spot.coordinate.longitude, latitudeDelta: 0.12, longitudeDelta: 0.28 },
+      { latitude: safeSpot.coordinate.latitude, longitude: safeSpot.coordinate.longitude, latitudeDelta: 0.12, longitudeDelta: 0.28 },
       420,
     );
     cardScrollRef.current?.scrollTo({ x: Math.max(0, idx * (CARD_WIDTH + CARD_GAP)), animated: true });
+    requestAnimationFrame(() => { if (isMounted.current) setSelectedSpot(safeSpot); });
     onFocusHandled?.();
   }, [focusSpotId]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -248,17 +363,23 @@ export default function SurfMapView({ spots, userReports, onDropReport, onConfir
     const nowClustered = region.latitudeDelta > CLUSTER_THRESHOLD;
     if (nowClustered !== clusteredRef.current) {
       clusteredRef.current = nowClustered;
-      setIsClustered(nowClustered);
+      if (isMounted.current) requestAnimationFrame(() => {
+        if (isMounted.current) setIsClustered(nowClustered);
+      });
     }
   }
 
   function selectSpot(spot: SurfSpot, idx: number) {
-    setSelectedSpot(spot);
+    const safeSpot = normalizeSurfSpotForMap(spot);
+    if (!safeSpot) {
+      console.warn('[SurfMapView] SKIP invalid surf spot press', spot?.id);
+      return;
+    }
     setDrawerTab('spots');
     mapRef.current?.animateToRegion(
       {
-        latitude: spot.coordinate.latitude,
-        longitude: spot.coordinate.longitude,
+        latitude: safeSpot.coordinate.latitude,
+        longitude: safeSpot.coordinate.longitude,
         latitudeDelta: 0.12,
         longitudeDelta: 0.28,
       },
@@ -268,6 +389,7 @@ export default function SurfMapView({ spots, userReports, onDropReport, onConfir
       x: Math.max(0, idx * (CARD_WIDTH + CARD_GAP)),
       animated: true,
     });
+    requestAnimationFrame(() => { if (isMounted.current) setSelectedSpot(safeSpot); });
   }
 
   async function handleLocateMe() {
@@ -298,12 +420,18 @@ export default function SurfMapView({ spots, userReports, onDropReport, onConfir
           showsScale={false}
           showsPointsOfInterest={false}
           showsBuildings={false}
+          removeClippedSubviews
+          maxZoomLevel={18}
           onRegionChange={handleRegionChange}
+          onMapReady={() => { if (isMounted.current) setMapReady(true); }}
         >
-          {SWELL_POSITIONS.map((coord, i) => (
+          {/* Swell direction arrow markers — disabled in EMERGENCY_NATIVE_SURF_MAP_ONLY mode
+              (custom View/Text children). Preserved below for re-enabling. */}
+          {mapReady && !EMERGENCY_NATIVE_SURF_MAP_ONLY && SWELL_POSITIONS.filter(c => isValidCoord(c.latitude, c.longitude)).map((coord, i) => (
             <Marker
               key={`swell-${i}`}
               coordinate={coord}
+              title=""
               tracksViewChanges={false}
               anchor={{ x: 0.5, y: 0.5 }}
             >
@@ -313,8 +441,11 @@ export default function SurfMapView({ spots, userReports, onDropReport, onConfir
             </Marker>
           ))}
 
-          {spots.map((spot) => {
-            const ripColor = RIP_COLORS[spot.ripCurrentRisk];
+          {spots.filter(spot => isValidCoord(spot.coordinate?.latitude, spot.coordinate?.longitude)).map((spot) => {
+            const ripColor = RIP_COLORS[spot.ripCurrentRisk as keyof typeof RIP_COLORS] ?? '#1a9e75';
+            if (!RIP_COLORS[spot.ripCurrentRisk as keyof typeof RIP_COLORS]) {
+              console.warn('SKIPPING INVALID MAP ITEM', 'rip-polyline', spot.id, spot.ripCurrentRisk);
+            }
             const beachLat = spot.coordinate.latitude - 0.007;
             return (
               <Polyline
@@ -329,17 +460,53 @@ export default function SurfMapView({ spots, userReports, onDropReport, onConfir
             );
           })}
 
-          {spots.map((spot, idx) => {
+          {mapReady && spots.filter(spot => isValidCoord(spot.coordinate?.latitude, spot.coordinate?.longitude)).map((spot) => {
+            const originalIdx = spots.findIndex(s => s.id === spot.id);
+            const safeSpot = normalizeSurfSpotForMap(spot);
+            if (!safeSpot) {
+              console.warn('[SurfMapView] SKIP spot with invalid data', spot?.id);
+              return null;
+            }
+
+            if (EMERGENCY_NATIVE_SURF_MAP_ONLY || EMERGENCY_NATIVE_SURF_SPOT_MARKERS_ONLY) {
+              // ── EMERGENCY MODE: native-only pin, zero custom children ──────────────
+              // No View/Text children inside the Marker — eliminates all
+              // RCTLegacyViewManagerInteropComponentView finalizeUpdates crashes.
+              // Wave height still shows in the cards/panel below the map.
+              const safePinColor = RATING_COLORS[safeSpot.rating as SurfRating] ?? '#5a6a7e';
+              const safeTitle = safeSpot.name;
+              const safeDesc = safeSpot.waveHeight || '';
+              return (
+                <Marker
+                  key={`spot-${safeSpot.id}`}
+                  coordinate={{
+                    latitude: safeSpot.coordinate.latitude,
+                    longitude: safeSpot.coordinate.longitude,
+                  }}
+                  title={safeTitle}
+                  description={safeDesc}
+                  pinColor={safePinColor}
+                  tracksViewChanges={false}
+                  onPress={() => selectSpot(spot, originalIdx)}
+                />
+              );
+            }
+
+            // ── ORIGINAL custom circular wave-height marker (re-enable by setting flag false) ──
             const isSelected = spot.id === selectedSpot?.id;
-            const circleColor = RATING_COLORS[spot.rating];
-            const heightLabel = spot.waveHeight.replace(' ft', '').replace('–', '-');
+            const circleColor = RATING_COLORS[spot.rating as SurfRating] ?? '#5a6a7e';
+            if (!RATING_COLORS[spot.rating as SurfRating]) {
+              console.warn('SKIPPING INVALID MAP ITEM', 'spot-rating', spot.id, spot.rating);
+            }
+            const heightLabel = String(spot.waveHeight ?? '—').replace(' ft', '').replace('–', '-');
             const reportCount = reportCountBySpot[spot.id] ?? 0;
             return (
               <Marker
-                key={`spot-${spot.id}-${isClustered ? 'c' : 'e'}`}
+                key={`spot-${String(spot.id)}`}
                 coordinate={spot.coordinate}
-                onPress={() => selectSpot(spot, idx)}
-                tracksViewChanges={true}
+                title={String(spot.name ?? 'Groundswell')}
+                onPress={() => selectSpot(spot, originalIdx)}
+                tracksViewChanges={false}
                 anchor={{ x: 0.5, y: 0.5 }}
               >
                 <View style={styles.spotMarkerWrap}>
@@ -347,51 +514,89 @@ export default function SurfMapView({ spots, userReports, onDropReport, onConfir
                     style={[
                       styles.spotCircle,
                       { backgroundColor: circleColor },
-                      isSelected && styles.spotCircleSelected,
+                      isSelected ? styles.spotCircleSelected : null,
                     ]}
                   >
-                    <Text style={[styles.spotCircleText, isSelected && styles.spotCircleTextLg]}>
-                      {heightLabel}
+                    <Text style={[styles.spotCircleText, isSelected ? styles.spotCircleTextLg : null]}>
+                      {String(heightLabel ?? '—')}
                     </Text>
                     <Text style={styles.spotCircleUnit}>ft</Text>
                   </View>
-                  {isClustered && reportCount > 0 && (
-                    <View style={styles.clusterBadge}>
-                      <Text style={styles.clusterBadgeText}>{reportCount}</Text>
-                    </View>
-                  )}
-                  {(hypeCounts[spot.id] ?? 0) > 0 && (
-                    <View style={styles.hypeBadge}>
-                      <Text style={styles.hypeBadgeText}>{hypeCounts[spot.id]}</Text>
-                    </View>
-                  )}
+                  <View style={[styles.clusterBadge, { opacity: (isClustered && reportCount > 0) ? 1 : 0 }]}>
+                    <Text style={styles.clusterBadgeText}>{String(reportCount)}</Text>
+                  </View>
+                  <View style={[styles.hypeBadge, { opacity: (hypeCounts[spot.id] ?? 0) > 0 ? 1 : 0 }]}>
+                    <Text style={styles.hypeBadgeText}>{String(hypeCounts[spot.id] ?? 0)}</Text>
+                  </View>
                 </View>
               </Marker>
             );
           })}
 
           {/* Individual hazard markers — only when zoomed in */}
-          {!isClustered && offsetReports.map(({ report, coordinate }) => (
-            <Marker
-              key={report.id}
-              coordinate={coordinate}
-              tracksViewChanges={false}
-              anchor={{ x: 0.5, y: 0.5 }}
-            >
-              <View style={styles.reportBubble}>
-                <Text style={styles.reportEmoji}>{report.emoji}</Text>
-                {report.source && (
-                  <Text style={[styles.reportSourceLabel, { color: SOURCE_COLOR[report.source] }]}>
-                    {SOURCE_LABEL[report.source]}
-                  </Text>
-                )}
-              </View>
-            </Marker>
-          ))}
+          {mapReady && !isClustered && (() => {
+            const rawCount = offsetReports.length;
+            const validReports = offsetReports.filter(({ report, coordinate }) => {
+              if (!report.id) { console.warn('SKIPPING INVALID SURF REPORT MARKER', report); return false; }
+              if (!isValidCoord(coordinate?.latitude, coordinate?.longitude)) { console.warn('SKIPPING INVALID SURF REPORT MARKER', report); return false; }
+              if (!report.emoji || typeof report.emoji !== 'string') { console.warn('SKIPPING INVALID SURF REPORT MARKER no emoji', report); return false; }
+              return true;
+            });
+            console.log('SURF REPORTS RAW COUNT', rawCount, 'SURF REPORTS VALID COUNT', validReports.length);
+            return validReports.map(({ report, coordinate }) => {
+              const safeEmoji = typeof report.emoji === 'string' && report.emoji.trim().length > 0
+                ? report.emoji
+                : '📍';
+              const safeLabel = String(report.label ?? report.hazardKey ?? 'Hazard report');
 
-          {userLocation && (
+              if (EMERGENCY_NATIVE_SURF_MAP_ONLY) {
+                // ── EMERGENCY MODE: native-only pin, zero custom children ──────────────
+                return (
+                  <Marker
+                    key={`report-${String(report.id)}`}
+                    coordinate={coordinate}
+                    title={`${safeEmoji} ${safeLabel}`}
+                    description=""
+                    pinColor="#e03b2f"
+                    tracksViewChanges={false}
+                  />
+                );
+              }
+              // ── Custom emoji bubble (preserved — re-enable via EMERGENCY_NATIVE_SURF_MAP_ONLY=false) ──
+              if (USE_SAFE_SURF_REPORT_MARKERS) {
+                return (
+                  <Marker
+                    key={`report-${String(report.id)}`}
+                    identifier={`report-${String(report.id)}`}
+                    coordinate={coordinate}
+                    title=""
+                    tracksViewChanges={false}
+                    anchor={{ x: 0.5, y: 0.5 }}
+                  >
+                    <View style={styles.reportBubble}>
+                      <Text style={styles.reportEmoji}>{safeEmoji}</Text>
+                    </View>
+                  </Marker>
+                );
+              }
+              return (
+                <Marker
+                  key={`report-${String(report.id)}`}
+                  coordinate={coordinate}
+                  title={safeEmoji}
+                  description={safeLabel}
+                />
+              );
+            });
+          })()}
+
+          {/* User location — disabled in EMERGENCY_NATIVE_SURF_MAP_ONLY mode.
+              tracksViewChanges=true + Animated.View children is a finalizeUpdates crash source on reopen.
+              Preserved below for re-enabling when EMERGENCY_NATIVE_SURF_MAP_ONLY = false. */}
+          {mapReady && !EMERGENCY_NATIVE_SURF_MAP_ONLY && userLocation && isValidCoord(userLocation.latitude, userLocation.longitude) && (
             <Marker
               coordinate={userLocation}
+              title=""
               anchor={{ x: 0.5, y: 0.5 }}
               tracksViewChanges
             >
@@ -430,7 +635,21 @@ export default function SurfMapView({ spots, userReports, onDropReport, onConfir
       </View>
 
       {/* ── BOTTOM DRAWER — 40% ── */}
-      <View style={styles.drawer}>
+      <ScrollView
+        style={styles.drawer}
+        contentContainerStyle={[styles.drawerContent, { paddingBottom: insets.bottom + 8 }]}
+        refreshControl={
+          <RefreshControl
+            refreshing={refreshing ?? false}
+            onRefresh={onRefresh}
+            tintColor={colors.accent}
+            colors={[colors.accent]}
+          />
+        }
+        alwaysBounceVertical
+        showsVerticalScrollIndicator={false}
+        scrollEnabled={false}
+      >
         <ScrollView
           horizontal
           showsHorizontalScrollIndicator={false}
@@ -496,7 +715,7 @@ export default function SurfMapView({ spots, userReports, onDropReport, onConfir
                     >
                       <Text style={styles.hypeBtnEmoji}>🤙</Text>
                       <Text style={[styles.hypeBtnCount, alreadyHyped && styles.hypeBtnCountActive]}>
-                        {displayHype}
+                        {String(displayHype ?? 0)}
                       </Text>
                     </TouchableOpacity>
                     <TouchableOpacity
@@ -596,10 +815,12 @@ export default function SurfMapView({ spots, userReports, onDropReport, onConfir
             ))}
           </ScrollView>
         )}
-      </View>
+      </ScrollView>
     </View>
   );
 }
+
+export default React.memo(SurfMapView);
 
 const styles = StyleSheet.create({
   container: {
@@ -818,9 +1039,13 @@ const styles = StyleSheet.create({
   // Bottom drawer (40%)
   drawer: {
     flex: 2,
+    minHeight: 180,
     backgroundColor: colors.backgroundCard,
     borderTopWidth: 1,
     borderTopColor: colors.border,
+  },
+  drawerContent: {
+    flexGrow: 1,
     paddingTop: 10,
   },
   pillRow: {
