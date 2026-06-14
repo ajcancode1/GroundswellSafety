@@ -1,6 +1,11 @@
 // Mapbox token: see src/lib/config.ts — MAPBOX_TOKEN / MAPBOX_DARK_STYLE
 // Full Mapbox integration (mapbox://styles/mapbox/dark-v11) requires @rnmapbox/maps + native build.
 // The dark trail style below approximates dark-v11 using react-native-maps custom styling.
+
+// EMERGENCY FLAG — when true, all Markers use native-only rendering (no custom View/Animated.View children).
+// Prevents RCTLegacyViewManagerInteropComponentView finalizeUpdates crash under New Architecture.
+// Disable after confirming newArchEnabled:false build is stable.
+const EMERGENCY_NATIVE_TRAIL_MAP_ONLY = true;
 import React, { useRef, useState, useEffect, useMemo, useCallback } from 'react';
 import {
   View,
@@ -606,7 +611,7 @@ function TrailMapScreen({ trail, userReports, onBack, onDropReport, externalHype
         )}
 
         {/* Direction arrows */}
-        {arrows
+        {!EMERGENCY_NATIVE_TRAIL_MAP_ONLY && arrows
           .filter(a => isValidCoord(a.coordinate.latitude, a.coordinate.longitude) && isFinite(a.rotation))
           .map((arrow, idx) => (
           <Marker
@@ -634,6 +639,18 @@ function TrailMapScreen({ trail, userReports, onBack, onDropReport, externalHype
           .map(({ report, coordinate }) => {
             const isNearby = nearbyHazardIds.has(report.id);
             const safeEmoji = String(report.emoji ?? '📍');
+            if (EMERGENCY_NATIVE_TRAIL_MAP_ONLY) {
+              return (
+                <Marker
+                  key={`hazard-${String(report.id)}`}
+                  coordinate={coordinate}
+                  title={safeEmoji}
+                  description=""
+                  pinColor="#e03b2f"
+                  tracksViewChanges={false}
+                />
+              );
+            }
             return (
               <Marker
                 key={`hazard-${String(report.id)}`}
@@ -657,7 +674,7 @@ function TrailMapScreen({ trail, userReports, onBack, onDropReport, externalHype
         }
 
         {/* User location dot */}
-        {userLocation && isValidCoord(userLocation.latitude, userLocation.longitude) && (
+        {!EMERGENCY_NATIVE_TRAIL_MAP_ONLY && userLocation && isValidCoord(userLocation.latitude, userLocation.longitude) && (
           <Marker
             coordinate={{ latitude: userLocation.latitude, longitude: userLocation.longitude }}
             title=""

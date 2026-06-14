@@ -441,7 +441,7 @@ function SurfMapView({ spots, userReports, onDropReport, onConfirmReport, focusS
             </Marker>
           ))}
 
-          {spots.filter(spot => isValidCoord(spot.coordinate?.latitude, spot.coordinate?.longitude)).map((spot) => {
+          {!EMERGENCY_NATIVE_SURF_MAP_ONLY && spots.filter(spot => isValidCoord(spot.coordinate?.latitude, spot.coordinate?.longitude)).map((spot) => {
             const ripColor = RIP_COLORS[spot.ripCurrentRisk as keyof typeof RIP_COLORS] ?? '#1a9e75';
             if (!RIP_COLORS[spot.ripCurrentRisk as keyof typeof RIP_COLORS]) {
               console.warn('SKIPPING INVALID MAP ITEM', 'rip-polyline', spot.id, spot.ripCurrentRisk);

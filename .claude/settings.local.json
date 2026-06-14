@@ -33,7 +33,9 @@
       "Bash(git add *)",
       "Bash(git commit -m ' *)",
       "WebFetch(domain:storage.googleapis.com)",
-      "Bash(npx expo-doctor *)"
+      "Bash(npx expo-doctor *)",
+      "Bash(git commit *)",
+      "Bash(eas build:logs bdd6d05b-a004-4ce8-8712-327d2257d43e)"
     ]
   }
 }

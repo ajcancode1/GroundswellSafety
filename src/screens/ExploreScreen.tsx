@@ -171,6 +171,7 @@ export default function ExploreScreen() {
 
   const loadReports = useCallback(async (signal?: AbortSignal) => {
     if (signal?.aborted) return;
+    console.log("SURF REPORT REFRESH START");
     try {
       const [surfResults, hikeResults] = await Promise.all([
         Promise.all(SURF_SPOTS.map(s => getActiveReports(s.id, 'surf'))),
@@ -178,14 +179,24 @@ export default function ExploreScreen() {
       ]);
       const all = [...surfResults.flat(), ...hikeResults.flat()];
       const sanitized = all
-        .map(r => normalizeReportForMap(r))
+        .map(r => {
+          const n = normalizeReportForMap(r);
+          if (n === null) {
+            console.warn("SURF REPORT FILTERED OUT", r, "failed normalization (bad id or invalid coordinates)");
+          }
+          return n;
+        })
         .filter((r): r is UserReport => r !== null);
       const seen = new Set<string>();
       const deduped = sanitized.filter(r => {
-        if (seen.has(r.id)) return false;
+        if (seen.has(r.id)) {
+          console.warn("SURF REPORT FILTERED OUT", r, "duplicate id");
+          return false;
+        }
         seen.add(r.id);
         return true;
       });
+      console.log("SURF REPORT REFRESH COMPLETE", deduped.length);
       if (deduped.length > 0 && !signal?.aborted) {
         requestAnimationFrame(() => { if (!signal?.aborted) setDbReports(deduped); });
       }
@@ -338,9 +349,10 @@ export default function ExploreScreen() {
       latitude: spot?.coordinate.latitude,
       longitude: spot?.coordinate.longitude,
     });
+    const spotType = surfSpot ? 'surf' : 'hike';
     const success = await submitReport({
       spotId: reportSpotId,
-      spotType: surfSpot ? 'surf' : 'hike',
+      spotType,
       hazardKey: data.hazardKey,
       note: data.note,
       latitude: spot?.coordinate.latitude,
@@ -349,6 +361,20 @@ export default function ExploreScreen() {
       sessionId,
     });
     console.log('[ExploreScreen] REPORT SUBMIT RESULT', success);
+    if (success) {
+      console.log("SURF REPORT SUBMITTED", {
+        spotId: reportSpotId,
+        spotType,
+        hazardKey: data.hazardKey,
+        emoji: data.emoji,
+        label: data.label,
+        latitude: spot?.coordinate.latitude,
+        longitude: spot?.coordinate.longitude,
+      });
+      // Trigger a safe refetch after 4 s — gives Supabase time to commit and works on
+      // both iOS and Android (onDismiss is iOS-only and fires 5.8 s after submit).
+      setTimeout(() => loadReports(), 4000);
+    }
   }
 
   async function handleConfirmReport(reportId: string) {
