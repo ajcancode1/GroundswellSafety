@@ -177,28 +177,48 @@ export default function ExploreScreen() {
         Promise.all(SURF_SPOTS.map(s => getActiveReports(s.id, 'surf'))),
         Promise.all(HIKE_TRAILS.map(t => getActiveReports(t.id, 'hike'))),
       ]);
-      const all = [...surfResults.flat(), ...hikeResults.flat()];
-      const sanitized = all
-        .map(r => {
-          const n = normalizeReportForMap(r);
-          if (n === null) {
-            console.warn("SURF REPORT FILTERED OUT", r, "failed normalization (bad id or invalid coordinates)");
-          }
-          return n;
-        })
-        .filter((r): r is UserReport => r !== null);
+
       const seen = new Set<string>();
-      const deduped = sanitized.filter(r => {
-        if (seen.has(r.id)) {
-          console.warn("SURF REPORT FILTERED OUT", r, "duplicate id");
-          return false;
-        }
-        seen.add(r.id);
-        return true;
-      });
-      console.log("SURF REPORT REFRESH COMPLETE", deduped.length);
-      if (deduped.length > 0 && !signal?.aborted) {
-        requestAnimationFrame(() => { if (!signal?.aborted) setDbReports(deduped); });
+      const normalizeBatch = (batch: UserReport[]) =>
+        batch
+          .map(r => {
+            const n = normalizeReportForMap(r);
+            if (n === null) {
+              console.warn("SURF REPORT FILTERED OUT", r, "failed normalization (bad id or invalid coordinates)");
+            }
+            return n;
+          })
+          .filter((r): r is UserReport => r !== null)
+          .filter(r => {
+            if (seen.has(r.id)) {
+              console.warn("SURF REPORT FILTERED OUT", r, "duplicate id");
+              return false;
+            }
+            seen.add(r.id);
+            return true;
+          });
+
+      const freshSurf = normalizeBatch(surfResults.flat());
+      const freshHike = normalizeBatch(hikeResults.flat());
+      console.log("SURF REPORT REFRESH COMPLETE", freshSurf.length + freshHike.length);
+
+      if (!signal?.aborted) {
+        requestAnimationFrame(() => {
+          if (signal?.aborted) return;
+          setDbReports(prev => {
+            const prevSurf = prev.filter(r => r.type === 'surf');
+            // If the surf fetch returned empty but we have previous valid surf reports,
+            // preserve them — the RPC may have had a transient failure while hike
+            // results came back fine, which would otherwise wipe surf from state.
+            if (freshSurf.length === 0 && prevSurf.length > 0) {
+              console.warn("SURF REPORT FETCH EMPTY - preserving previous reports");
+              const merged = [...prevSurf, ...freshHike];
+              return merged.length > 0 ? merged : prev;
+            }
+            const merged = [...freshSurf, ...freshHike];
+            return merged.length > 0 ? merged : prev;
+          });
+        });
       }
     } catch {
       // keep existing
@@ -301,7 +321,9 @@ export default function ExploreScreen() {
   // Use DB reports when available, fall back to static demo data
   const activeSurfReports = useMemo(() => {
     const db = dbReports.filter(r => r.type === 'surf');
-    return db.length > 0 ? db : SURF_REPORTS;
+    const result = db.length > 0 ? db : SURF_REPORTS;
+    console.log("SURF REPORT DISPLAY COUNT", result.length);
+    return result;
   }, [dbReports]);
 
   const activeHikeReports = useMemo(() => {

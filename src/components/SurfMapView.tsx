@@ -63,6 +63,12 @@ const INITIAL_REGION: Region = {
 
 const CLUSTER_THRESHOLD = 0.3;
 
+// Visual-only north offset applied to surf report markers so they don't overlap
+// the surf spot native pin (which shares the same stored coordinate).
+// ~133 m north — keeps the report clearly within the beach area.
+// Never stored to Supabase; only used during map rendering.
+const REPORT_DISPLAY_LAT_OFFSET = 0.0012;
+
 const isValidCoord = (lat: any, lng: any): boolean => {
   return typeof lat === 'number' && typeof lng === 'number' &&
     !isNaN(lat) && !isNaN(lng) &&
@@ -293,8 +299,18 @@ function SurfMapView({ spots, userReports, onDropReport, onConfirmReport, focusS
   const activeReports = useMemo(
     () => userReports
       .map(r => normalizeReportForMap(r))
-      .filter((r): r is UserReport => r !== null)
-      .filter(r => !isReportExpired(r) && !deletedIds.has(r.id)),
+      .filter((r): r is UserReport => {
+        if (r === null) return false;
+        if (isReportExpired(r)) {
+          console.warn("SURF REPORT HIDDEN", r.id, "expired");
+          return false;
+        }
+        if (deletedIds.has(r.id)) {
+          console.warn("SURF REPORT HIDDEN", r.id, "deleted by user this session");
+          return false;
+        }
+        return true;
+      }),
     [userReports, deletedIds],
   );
 
@@ -315,19 +331,36 @@ function SurfMapView({ spots, userReports, onDropReport, onConfirmReport, focusS
   }
 
   const offsetReports = useMemo(() => {
-    const validReports = activeReports.filter(r =>
-      isValidCoord(r.coordinate?.latitude, r.coordinate?.longitude)
-    );
-    const groups = new Map<string, UserReport[]>();
-    for (const r of validReports) {
-      const key = `${r.coordinate.latitude.toFixed(4)},${r.coordinate.longitude.toFixed(4)}`;
+    const validReports = activeReports.filter(r => {
+      if (!isValidCoord(r.coordinate?.latitude, r.coordinate?.longitude)) {
+        console.warn("SURF REPORT HIDDEN", r.id, "invalid coordinates after normalization");
+        return false;
+      }
+      return true;
+    });
+
+    // Apply a small deterministic north offset to every report's display coordinate
+    // so the native red report pin does not overlap the native surf spot pin.
+    // This offset is display-only — Supabase data is unchanged.
+    const shiftedItems = validReports.map(r => ({
+      report: r,
+      base: { latitude: r.coordinate.latitude + REPORT_DISPLAY_LAT_OFFSET, longitude: r.coordinate.longitude },
+    }));
+
+    const groups = new Map<string, typeof shiftedItems>();
+    for (const item of shiftedItems) {
+      const key = `${item.base.latitude.toFixed(4)},${item.base.longitude.toFixed(4)}`;
       if (!groups.has(key)) groups.set(key, []);
-      groups.get(key)!.push(r);
+      groups.get(key)!.push(item);
     }
-    return validReports.map(r => {
-      const key = `${r.coordinate.latitude.toFixed(4)},${r.coordinate.longitude.toFixed(4)}`;
+
+    return shiftedItems.map(({ report, base }) => {
+      const key = `${base.latitude.toFixed(4)},${base.longitude.toFixed(4)}`;
       const group = groups.get(key)!;
-      return { report: r, coordinate: getOffsetCoordinate(r.coordinate, group.indexOf(r), group.length) };
+      const idx = group.findIndex(g => g.report.id === report.id);
+      const displayCoord = getOffsetCoordinate(base, idx, group.length);
+      console.log("SURF REPORT MARKER COORDS", report.id, report.coordinate, displayCoord);
+      return { report, coordinate: displayCoord };
     });
   }, [activeReports]);
 
@@ -559,6 +592,7 @@ function SurfMapView({ spots, userReports, onDropReport, onConfirmReport, focusS
                     description=""
                     pinColor="#e03b2f"
                     tracksViewChanges={false}
+                    zIndex={10}
                   />
                 );
               }
