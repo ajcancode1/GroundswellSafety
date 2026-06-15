@@ -95,6 +95,9 @@ export async function fetchAndCacheAlerts(signal?: AbortSignal): Promise<LiveAle
     });
   }
 
+  console.log("ALERTS SOURCE", "NWS New York / api.weather.gov (ANZ335,ANZ338,ANZ331,ANZ332,ANZ340,ANZ350,ANZ353,ANZ355)", alerts.length);
+  console.log("ALERTS LAST UPDATED", new Date().toISOString());
+
   if (alerts.length > 0) {
     await AsyncStorage.multiSet([
       [CACHE_ALERTS, JSON.stringify(alerts)],

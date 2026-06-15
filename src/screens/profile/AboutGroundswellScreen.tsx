@@ -58,12 +58,12 @@ export default function AboutGroundswellScreen({ navigation }: Props) {
         <View style={styles.socialRow}>
           <TouchableOpacity
             style={styles.socialBtn}
-            onPress={() => Linking.openURL('https://instagram.com/groundswellapp')}
+            onPress={() => Linking.openURL('https://instagram.com/groundswell.app')}
             activeOpacity={0.7}
           >
             <Text style={styles.socialEmoji}>📸</Text>
             <Text style={styles.socialLabel}>Instagram</Text>
-            <Text style={styles.socialHandle}>@groundswellapp</Text>
+            <Text style={styles.socialHandle}>@groundswell.app</Text>
           </TouchableOpacity>
           <TouchableOpacity
             style={styles.socialBtn}

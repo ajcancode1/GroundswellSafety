@@ -200,6 +200,13 @@ export default function ExploreScreen() {
 
       const freshSurf = normalizeBatch(surfResults.flat());
       const freshHike = normalizeBatch(hikeResults.flat());
+
+      const surfBySpot: Record<string, number> = {};
+      freshSurf.forEach(r => { surfBySpot[r.spotId] = (surfBySpot[r.spotId] ?? 0) + 1; });
+      Object.entries(surfBySpot).forEach(([spotId, count]) => {
+        console.log("SURF REPORTS FOR SPOT", spotId, count);
+      });
+
       console.log("SURF REPORT REFRESH COMPLETE", freshSurf.length + freshHike.length);
 
       if (!signal?.aborted) {

@@ -63,11 +63,10 @@ const INITIAL_REGION: Region = {
 
 const CLUSTER_THRESHOLD = 0.3;
 
-// Visual-only north offset applied to surf report markers so they don't overlap
-// the surf spot native pin (which shares the same stored coordinate).
-// ~133 m north — keeps the report clearly within the beach area.
-// Never stored to Supabase; only used during map rendering.
-const REPORT_DISPLAY_LAT_OFFSET = 0.0012;
+// Display-only latitude offset for surf report markers — separates them from the spot pin.
+// Negative = south (toward the Atlantic for all Long Island south-shore beaches).
+// ~89 m offshore. Never stored to Supabase; only used during map rendering.
+const REPORT_DISPLAY_LAT_OFFSET = -0.0008;
 
 const isValidCoord = (lat: any, lng: any): boolean => {
   return typeof lat === 'number' && typeof lng === 'number' &&
@@ -339,9 +338,9 @@ function SurfMapView({ spots, userReports, onDropReport, onConfirmReport, focusS
       return true;
     });
 
-    // Apply a small deterministic north offset to every report's display coordinate
-    // so the native red report pin does not overlap the native surf spot pin.
-    // This offset is display-only — Supabase data is unchanged.
+    // Apply a small deterministic south offset (toward water) to every report's
+    // display coordinate so the native red pin does not overlap the spot pin.
+    // Display-only — Supabase data is unchanged.
     const shiftedItems = validReports.map(r => ({
       report: r,
       base: { latitude: r.coordinate.latitude + REPORT_DISPLAY_LAT_OFFSET, longitude: r.coordinate.longitude },
@@ -359,7 +358,7 @@ function SurfMapView({ spots, userReports, onDropReport, onConfirmReport, focusS
       const group = groups.get(key)!;
       const idx = group.findIndex(g => g.report.id === report.id);
       const displayCoord = getOffsetCoordinate(base, idx, group.length);
-      console.log("SURF REPORT MARKER COORDS", report.id, report.coordinate, displayCoord);
+      console.log("SURF REPORT DISPLAY COORD", report.id, report.coordinate, displayCoord);
       return { report, coordinate: displayCoord };
     });
   }, [activeReports]);
