@@ -236,6 +236,7 @@ const styles = StyleSheet.create({
     backgroundColor: colors.backgroundElevated,
     borderWidth: 1,
     borderColor: colors.border,
+    flexShrink: 0,
   },
   pillActive: {
     backgroundColor: colors.accent,
