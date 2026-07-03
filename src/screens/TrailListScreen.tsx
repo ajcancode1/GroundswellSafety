@@ -222,10 +222,10 @@ const styles = StyleSheet.create({
     fontSize: 13,
     paddingLeft: 8,
   },
-  filterScroll: { flexGrow: 0 },
+  filterScroll: { flexGrow: 0, height: 48 },
   filterContent: {
     paddingHorizontal: 16,
-    paddingBottom: 10,
+    paddingVertical: 8,
     gap: 7,
     alignItems: 'center',
   },
@@ -237,6 +237,9 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: colors.border,
     flexShrink: 0,
+    minHeight: 32,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   pillActive: {
     backgroundColor: colors.accent,
@@ -245,6 +248,7 @@ const styles = StyleSheet.create({
   pillText: {
     color: colors.textSecondary,
     fontSize: 12,
+    lineHeight: 16,
     fontFamily: 'DMSans_700Bold',
   },
   pillTextActive: { color: '#fff' },
