@@ -5,7 +5,6 @@ import { SurfSpot } from '../data/surfSpots';
 import { HikeTrail } from '../data/hikeTrails';
 import { UserReport } from '../data/userReports';
 import { isReportExpired } from '../utils/reportExpiry';
-import RatingPill from './RatingPill';
 import ConditionChip from './ConditionChip';
 
 interface Props {
@@ -36,13 +35,6 @@ function scoreHike(trail: HikeTrail, activeReportCount: number): number {
   else if (trail.difficulty === 'Hard') score -= 5;
   return score;
 }
-
-const RATING_COLORS: Record<string, string> = {
-  PUMPING: '#00c896',
-  FAIR: '#f0a500',
-  POOR: '#e03b2f',
-  CLOSED: '#5a6a7e',
-};
 
 export default function BestSpotCard({ surfSpots, hikeTrails, userReports, onSurfPress, onHikePress }: Props) {
   const { bestSurf, bestHike } = useMemo(() => {
@@ -76,9 +68,6 @@ export default function BestSpotCard({ surfSpots, hikeTrails, userReports, onSur
           <Text style={styles.sideIcon}>🏄</Text>
           <Text style={styles.sideName} numberOfLines={1}>{bestSurf.name}</Text>
           <Text style={styles.sideDetail}>{bestSurf.waveHeight}</Text>
-          <View style={[styles.ratingPill, { backgroundColor: RATING_COLORS[bestSurf.rating] + '22', borderColor: RATING_COLORS[bestSurf.rating] + '55' }]}>
-            <Text style={[styles.ratingText, { color: RATING_COLORS[bestSurf.rating] }]}>{bestSurf.rating}</Text>
-          </View>
         </TouchableOpacity>
 
         <View style={styles.divider} />
@@ -141,18 +130,6 @@ const styles = StyleSheet.create({
     color: colors.textSecondary,
     fontSize: 11,
     fontFamily: 'DMSans_400Regular',
-  },
-  ratingPill: {
-    borderRadius: 4,
-    paddingHorizontal: 6,
-    paddingVertical: 2,
-    borderWidth: 1,
-    marginTop: 2,
-  },
-  ratingText: {
-    fontSize: 10,
-    fontFamily: 'DMSans_700Bold',
-    letterSpacing: 0.4,
   },
   divider: {
     width: 1,
