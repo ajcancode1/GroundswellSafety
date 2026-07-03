@@ -7,7 +7,8 @@ export type ProfileRoute =
   | 'About'
   | 'TermsOfService'
   | 'PrivacyPolicy'
-  | 'Auth';
+  | 'Auth'
+  | 'AuthSuccess';
 
 export interface ProfileNavigation {
   navigate: (route: ProfileRoute) => void;

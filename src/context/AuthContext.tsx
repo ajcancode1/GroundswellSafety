@@ -12,13 +12,17 @@ function makeUUID(): string {
   });
 }
 
+type SignUpResult =
+  | { ok: true; email: string; needsEmailConfirmation: boolean }
+  | { ok: false; reason: 'existing_user' | 'profile_insert_failed' | 'auth_error'; message: string };
+
 interface AuthState {
   user: User | null;
   session: Session | null;
   sessionId: string;
   loading: boolean;
   signIn: (email: string, password: string) => Promise<string | null>;
-  signUp: (email: string, password: string) => Promise<string | null>;
+  signUp: (email: string, password: string) => Promise<SignUpResult>;
   signOut: () => Promise<void>;
 }
 
@@ -28,7 +32,11 @@ const AuthContext = createContext<AuthState>({
   sessionId: '',
   loading: true,
   signIn: async () => null,
-  signUp: async () => null,
+  signUp: async () => ({
+    ok: false,
+    reason: 'auth_error',
+    message: 'Auth is not ready.',
+  }),
   signOut: async () => {},
 });
 
@@ -66,16 +74,70 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     return error?.message ?? null;
   }, []);
 
-  const signUp = useCallback(async (email: string, password: string): Promise<string | null> => {
-    const { data, error } = await supabase.auth.signUp({ email, password });
-    if (error) return error.message;
-    if (data.user) {
-      await supabase.from('profiles').upsert(
-        { id: data.user.id, email: data.user.email ?? email },
-        { onConflict: 'id' },
-      );
+  const signUp = useCallback(async (email: string, password: string): Promise<SignUpResult> => {
+    const normalizedEmail = email.trim().toLowerCase();
+
+    const { data, error } = await supabase.auth.signUp({
+      email: normalizedEmail,
+      password,
+    });
+
+    if (error) {
+      const message = error.message.toLowerCase();
+      if (
+        message.includes('already') ||
+        message.includes('registered') ||
+        message.includes('exists')
+      ) {
+        return {
+          ok: false,
+          reason: 'existing_user',
+          message: 'An account already exists for this email. Please sign in instead.',
+        };
+      }
+
+      return { ok: false, reason: 'auth_error', message: error.message };
     }
-    return null;
+
+    const identities = data.user?.identities ?? [];
+    if (data.user && identities.length === 0) {
+      return {
+        ok: false,
+        reason: 'existing_user',
+        message: 'An account already exists for this email. Please sign in instead.',
+      };
+    }
+
+    if (!data.user) {
+      return {
+        ok: false,
+        reason: 'auth_error',
+        message: 'We could not create your account. Please try again.',
+      };
+    }
+
+    const { error: profileError } = await supabase
+      .from('profiles')
+      .upsert(
+        { id: data.user.id, email: data.user.email ?? normalizedEmail },
+        { onConflict: 'id' },
+      )
+      .select('id')
+      .single();
+
+    if (profileError) {
+      return {
+        ok: false,
+        reason: 'profile_insert_failed',
+        message: 'Your login was created, but your profile could not be saved. Please try again.',
+      };
+    }
+
+    return {
+      ok: true,
+      email: normalizedEmail,
+      needsEmailConfirmation: !data.session,
+    };
   }, []);
 
   const signOut = useCallback(async () => {

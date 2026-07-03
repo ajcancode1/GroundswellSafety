@@ -71,18 +71,35 @@ export default function AuthScreen({ navigation, onSignInSuccess }: Props) {
     if (!validate()) return;
     setLoading(true);
     setError(null);
-    const err = mode === 'signin'
-      ? await signIn(email.trim(), password)
-      : await signUp(email.trim(), password);
-    setLoading(false);
-    if (err) {
-      setError(err);
-    } else if (mode === 'signup') {
-      setSuccess(true);
-    } else {
+
+    if (mode === 'signin') {
+      const err = await signIn(email.trim(), password);
+      setLoading(false);
+
+      if (err) {
+        setError(err);
+        return;
+      }
+
       navigation.goBack();
       onSignInSuccess?.();
+      return;
     }
+
+    const result = await signUp(email.trim(), password);
+    setLoading(false);
+
+    if (!result.ok) {
+      setError(result.message);
+      return;
+    }
+
+    if (result.needsEmailConfirmation) {
+      setSuccess(true);
+      return;
+    }
+
+    navigation.navigate('AuthSuccess');
   }
 
   return (

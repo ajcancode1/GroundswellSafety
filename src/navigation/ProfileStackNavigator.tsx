@@ -3,6 +3,7 @@ import { useNavigation } from '@react-navigation/native';
 import { ProfileRoute, ProfileNavigation } from '../types/navigation';
 import ProfileScreen from '../screens/ProfileScreen';
 import AuthScreen from '../screens/AuthScreen';
+import AuthSuccessScreen from '../screens/AuthSuccessScreen';
 import EditProfileScreen from '../screens/profile/EditProfileScreen';
 import NotificationSettingsScreen from '../screens/profile/NotificationSettingsScreen';
 import MySavedSpotsScreen from '../screens/profile/MySavedSpotsScreen';
@@ -24,6 +25,13 @@ export default function ProfileStackNavigator() {
   switch (current) {
     case 'Auth':
       return <AuthScreen navigation={navigation} onSignInSuccess={() => tabNav.navigate('Explore')} />;
+    case 'AuthSuccess':
+      return (
+        <AuthSuccessScreen
+          navigation={navigation}
+          onContinue={() => tabNav.navigate('Explore')}
+        />
+      );
     case 'EditProfile':
       return <EditProfileScreen navigation={navigation} />;
     case 'NotificationSettings':
