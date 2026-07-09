@@ -11,11 +11,14 @@ import {
   Animated,
   Alert,
   RefreshControl,
+  Dimensions,
 } from 'react-native';
 import { useFocusEffect } from '@react-navigation/native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import MapView, { Marker, Polyline, Region } from 'react-native-maps';
 import * as Location from 'expo-location';
+import { Gesture, GestureDetector } from 'react-native-gesture-handler';
+import ReanimatedLib, { useSharedValue, useAnimatedStyle, withSpring } from 'react-native-reanimated';
 import { SurfSpot, SurfRating, HAZARD_META } from '../data/surfSpots';
 import { UserReport } from '../data/userReports';
 import { isReportExpired } from '../utils/reportExpiry';
@@ -149,6 +152,13 @@ const EMERGENCY_NATIVE_SURF_SPOT_MARKERS_ONLY = true;
 const CARD_WIDTH = 158;
 const CARD_GAP = 10;
 
+// Draggable beach-hub sheet — two snap points, sized as a ratio of the measured
+// container height so behavior stays consistent across iPhone screen sizes.
+const SHEET_COLLAPSED_RATIO = 0.40; // matches the hub's original ~40% split with the map
+const SHEET_EXPANDED_RATIO = 0.80; // leaves a peek of map visible, stays clear of the tab bar
+const SHEET_MIN_COLLAPSED_HEIGHT = 200;
+const INITIAL_CONTAINER_HEIGHT_GUESS = Dimensions.get('window').height * 0.6;
+
 function getOffsetCoordinate(
   base: { latitude: number; longitude: number },
   index: number,
@@ -222,6 +232,45 @@ function SurfMapView({ spots, userReports, onDropReport, onConfirmReport, focusS
   const abortController = useRef(new AbortController());
   const isMounted = useRef(true);
   const [mapReady, setMapReady] = useState(false);
+
+  // Draggable beach-hub sheet — collapsed/expanded snap points sized from the
+  // measured container height (see onLayout on the root View below).
+  const [containerHeight, setContainerHeight] = useState(INITIAL_CONTAINER_HEIGHT_GUESS);
+  const collapsedHeight = Math.max(SHEET_MIN_COLLAPSED_HEIGHT, containerHeight * SHEET_COLLAPSED_RATIO);
+  const expandedHeight = containerHeight * SHEET_EXPANDED_RATIO;
+  const sheetTranslateY = useSharedValue(0);
+  const sheetDragStartY = useSharedValue(0);
+  const sheetMaxTranslateY = useSharedValue(0);
+  const hasSetInitialSheetPosition = useRef(false);
+
+  useEffect(() => {
+    const nextMax = Math.max(0, expandedHeight - collapsedHeight);
+    sheetMaxTranslateY.value = nextMax;
+    if (!hasSetInitialSheetPosition.current) {
+      sheetTranslateY.value = nextMax; // start collapsed, matching the hub's original height
+      hasSetInitialSheetPosition.current = true;
+    }
+  }, [expandedHeight, collapsedHeight]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const sheetPanGesture = Gesture.Pan()
+    .onStart(() => {
+      sheetDragStartY.value = sheetTranslateY.value;
+    })
+    .onUpdate((e) => {
+      const next = sheetDragStartY.value + e.translationY;
+      sheetTranslateY.value = Math.min(Math.max(next, 0), sheetMaxTranslateY.value);
+    })
+    .onEnd((e) => {
+      const midpoint = sheetMaxTranslateY.value / 2;
+      let target = sheetTranslateY.value < midpoint ? 0 : sheetMaxTranslateY.value;
+      if (e.velocityY < -500) target = 0;
+      else if (e.velocityY > 500) target = sheetMaxTranslateY.value;
+      sheetTranslateY.value = withSpring(target, { damping: 22, stiffness: 210, mass: 0.9 });
+    });
+
+  const sheetAnimatedStyle = useAnimatedStyle(() => ({
+    transform: [{ translateY: sheetTranslateY.value }],
+  }));
 
   useEffect(() => {
     const t = setTimeout(() => {
@@ -449,8 +498,11 @@ function SurfMapView({ spots, userReports, onDropReport, onConfirmReport, focusS
   const arrowChar = COMPASS_ARROW[dominantSwellDir] ?? '↑';
 
   return (
-    <View style={styles.container}>
-      {/* ── MAP SECTION — 60% ── */}
+    <View
+      style={styles.container}
+      onLayout={(e) => setContainerHeight(e.nativeEvent.layout.height)}
+    >
+      {/* ── MAP SECTION — fills the full container; size never changes during drag ── */}
       <View style={styles.mapSection}>
         <MapView
           ref={mapRef}
@@ -660,8 +712,9 @@ function SurfMapView({ spots, userReports, onDropReport, onConfirmReport, focusS
           )}
         </MapView>
 
-        {/* Search + Locate-me */}
-        <View style={styles.floatingBtns}>
+        {/* Search + Locate-me — anchored above the hub's collapsed height so they stay
+            visible/tappable at rest; dragging the hub up covers them, same as most map apps. */}
+        <View style={[styles.floatingBtns, { bottom: collapsedHeight + 16 }]}>
           <TouchableOpacity style={styles.floatBtn} activeOpacity={0.8}>
             <Text style={styles.floatBtnIcon}>🔍</Text>
           </TouchableOpacity>
@@ -671,22 +724,30 @@ function SurfMapView({ spots, userReports, onDropReport, onConfirmReport, focusS
         </View>
       </View>
 
-      {/* ── BOTTOM DRAWER — 40% ── */}
-      <ScrollView
-        style={styles.drawer}
-        contentContainerStyle={[styles.drawerContent, { paddingBottom: insets.bottom + 8 }]}
-        refreshControl={
-          <RefreshControl
-            refreshing={refreshing ?? false}
-            onRefresh={onRefresh}
-            tintColor={colors.accent}
-            colors={[colors.accent]}
-          />
-        }
-        alwaysBounceVertical
-        showsVerticalScrollIndicator={false}
-        scrollEnabled={drawerTab === 'spots' && !!selectedSpot}
-      >
+      {/* ── DRAGGABLE BEACH HUB — snaps between collapsed/expanded; drag is isolated to the
+          handle strip below, so it never competes with the hub's own scrolling/taps. ── */}
+      <ReanimatedLib.View style={[styles.sheet, { height: expandedHeight }, sheetAnimatedStyle]}>
+        <GestureDetector gesture={sheetPanGesture}>
+          <View style={styles.sheetHandleZone} hitSlop={{ top: 10, bottom: 10, left: 24, right: 24 }}>
+            <View style={styles.sheetHandleBar} />
+          </View>
+        </GestureDetector>
+
+        <ScrollView
+          style={styles.drawer}
+          contentContainerStyle={[styles.drawerContent, { paddingBottom: insets.bottom + 8 }]}
+          refreshControl={
+            <RefreshControl
+              refreshing={refreshing ?? false}
+              onRefresh={onRefresh}
+              tintColor={colors.accent}
+              colors={[colors.accent]}
+            />
+          }
+          alwaysBounceVertical
+          showsVerticalScrollIndicator={false}
+          scrollEnabled={drawerTab === 'spots' && !!selectedSpot}
+        >
         <ScrollView
           horizontal
           showsHorizontalScrollIndicator={false}
@@ -936,7 +997,8 @@ function SurfMapView({ spots, userReports, onDropReport, onConfirmReport, focusS
             ))}
           </ScrollView>
         )}
-      </ScrollView>
+        </ScrollView>
+      </ReanimatedLib.View>
     </View>
   );
 }
@@ -947,11 +1009,13 @@ const styles = StyleSheet.create({
   container: {
     flex: 1,
     backgroundColor: '#071320',
+    overflow: 'hidden',
   },
 
-  // Map section (60%)
+  // Map section — fills the full container; the beach hub floats on top of it as a
+  // draggable sheet, so the map's own size never changes during a drag.
   mapSection: {
-    flex: 3,
+    flex: 1,
   },
   swellArrow: {
     width: 34,
@@ -1157,13 +1221,31 @@ const styles = StyleSheet.create({
     fontSize: 18,
   },
 
-  // Bottom drawer (40%)
-  drawer: {
-    flex: 2,
-    minHeight: 180,
+  // Draggable beach hub sheet — absolutely positioned, fixed height, animated via
+  // transform only (see sheetAnimatedStyle) so it never triggers a map/layout resize.
+  sheet: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    bottom: 0,
     backgroundColor: colors.backgroundCard,
     borderTopWidth: 1,
     borderTopColor: colors.border,
+  },
+  sheetHandleZone: {
+    paddingVertical: 8,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  sheetHandleBar: {
+    width: 36,
+    height: 4,
+    borderRadius: 2,
+    backgroundColor: colors.border,
+  },
+  drawer: {
+    flex: 1,
+    backgroundColor: colors.backgroundCard,
   },
   drawerContent: {
     flexGrow: 1,
