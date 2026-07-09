@@ -15,7 +15,6 @@ import { useAuth } from '../../context/AuthContext';
 import { getSavedSpots, unsaveSpot, SavedSpot } from '../../lib/supabaseService';
 import { SURF_SPOTS, SurfSpot } from '../../data/surfSpots';
 import { HIKE_TRAILS, HikeTrail } from '../../data/hikeTrails';
-import RatingPill from '../../components/RatingPill';
 import ConditionChip from '../../components/ConditionChip';
 
 interface Props {
@@ -106,7 +105,6 @@ export default function MySavedSpotsScreen({ navigation }: Props) {
                 <Text style={styles.rowLocation} numberOfLines={1}>{item.location}</Text>
               </View>
               <View style={styles.rowRight}>
-                {item.surfSpot && <RatingPill rating={item.surfSpot.rating} />}
                 {item.hikeTrail && <ConditionChip condition={item.hikeTrail.condition} />}
                 <TouchableOpacity onPress={() => handleUnsave(item)} style={styles.unsaveBtn} hitSlop={{ top: 8, left: 8, bottom: 8, right: 8 }}>
                   <Text style={styles.unsaveBtnText}>🔖</Text>

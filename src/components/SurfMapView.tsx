@@ -660,16 +660,6 @@ function SurfMapView({ spots, userReports, onDropReport, onConfirmReport, focusS
           )}
         </MapView>
 
-        {/* Rating legend */}
-        <View style={styles.legend}>
-          {(Object.entries(RATING_COLORS) as [SurfRating, string][]).map(([rating, color]) => (
-            <View key={rating} style={styles.legendItem}>
-              <View style={[styles.legendDot, { backgroundColor: color }]} />
-              <Text style={styles.legendLabel}>{rating}</Text>
-            </View>
-          ))}
-        </View>
-
         {/* Search + Locate-me */}
         <View style={styles.floatingBtns}>
           <TouchableOpacity style={styles.floatBtn} activeOpacity={0.8}>
@@ -705,9 +695,9 @@ function SurfMapView({ spots, userReports, onDropReport, onConfirmReport, focusS
         >
           {(['spots', 'hazards', 'swell'] as DrawerTab[]).map((tab) => {
             const LABELS: Record<DrawerTab, string> = {
-              spots: 'Surf Spots',
+              spots: 'Beaches',
               hazards: 'Hazard Reports',
-              swell: 'Swell Data',
+              swell: 'Wave Conditions',
             };
             return (
               <TouchableOpacity
@@ -819,7 +809,6 @@ function SurfMapView({ spots, userReports, onDropReport, onConfirmReport, focusS
           >
             {spots.map((spot, idx) => {
               const isSelected = spot.id === selectedSpot?.id;
-              const ratingColor = RATING_COLORS[spot.rating];
               const displayHype = hypeCounts[spot.id] ?? spot.hypeCount;
               const alreadyHyped = hypedSpots.has(spot.id);
               return (
@@ -829,15 +818,14 @@ function SurfMapView({ spots, userReports, onDropReport, onConfirmReport, focusS
                   onPress={() => selectSpot(spot, idx)}
                   activeOpacity={0.85}
                 >
-                  <View style={styles.cardTopRow}>
-                    <View style={[styles.ratingDot, { backgroundColor: ratingColor }]} />
-                    <Text style={[styles.cardRatingLabel, { color: ratingColor }]}>{spot.rating}</Text>
-                  </View>
                   <Text style={styles.cardName} numberOfLines={1}>{spot.name}</Text>
-                  <Text style={styles.cardWave}>{spot.waveHeight}</Text>
+                  <View style={styles.waveHeightBlock}>
+                    <Text style={styles.waveHeightLabel}>🌊 Wave Height</Text>
+                    <Text style={styles.waveHeightValue} numberOfLines={1}>{spot.waveHeight}</Text>
+                  </View>
                   <View style={styles.cardStatRow}>
-                    <Text style={styles.cardStat}>💨 {spot.windSpeed}</Text>
-                    <Text style={styles.cardStat}>🌡️ {spot.waterTemp}</Text>
+                    <Text style={styles.cardStat} numberOfLines={1}>💨 {spot.windSpeed}</Text>
+                    <Text style={styles.cardStat} numberOfLines={1}>🌡️ {spot.waterTemp}</Text>
                   </View>
                   <View style={styles.cardActionRow}>
                     <TouchableOpacity
@@ -1242,34 +1230,26 @@ const styles = StyleSheet.create({
     elevation: 10,
     transform: [{ scale: 1.03 }],
   },
-  cardTopRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-    marginBottom: 6,
-  },
-  ratingDot: {
-    width: 8,
-    height: 8,
-    borderRadius: 4,
-  },
-  cardRatingLabel: {
-    fontSize: 10,
-    fontFamily: 'DMSans_700Bold',
-    letterSpacing: 0.5,
-  },
   cardName: {
     color: colors.text,
     fontSize: 13,
     fontFamily: 'DMSans_700Bold',
-    marginBottom: 4,
-  },
-  cardWave: {
-    color: '#fff',
-    fontSize: 22,
-    fontFamily: 'Syne_700Bold',
-    lineHeight: 26,
     marginBottom: 6,
+  },
+  waveHeightBlock: {
+    marginBottom: 8,
+  },
+  waveHeightLabel: {
+    color: colors.textMuted,
+    fontSize: 10,
+    fontFamily: 'DMSans_500Medium',
+    marginBottom: 2,
+  },
+  waveHeightValue: {
+    color: '#fff',
+    fontSize: 15,
+    fontFamily: 'Syne_700Bold',
+    lineHeight: 18,
   },
   cardStatRow: {
     flexDirection: 'row',

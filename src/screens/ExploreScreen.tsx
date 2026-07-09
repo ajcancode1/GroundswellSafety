@@ -494,7 +494,7 @@ export default function ExploreScreen() {
             onPress={() => setActiveTab('surf')}
           >
             <Text style={[styles.toggleText, activeTab === 'surf' && styles.toggleTextActive]}>
-              🏄 Surf
+              🏖️ Beach
             </Text>
           </TouchableOpacity>
           <TouchableOpacity
