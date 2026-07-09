@@ -74,15 +74,19 @@ export default function AlertsScreen() {
     if (cached.length > 0 && !signal.aborted) {
       setAlerts(cached);
       setLastFetchTs(ts);
+      console.log("ALERTS CACHE USED", cached.length);
     }
     try {
       const fresh = await fetchAndCacheAlerts(signal);
-      if (fresh.length > 0 && !signal.aborted) {
+      if (!signal.aborted) {
         setAlerts(fresh);
         setLastFetchTs(Date.now());
+        console.log("ALERTS LAST SUCCESSFUL LIVE FETCH", new Date().toISOString());
       }
-    } catch {
-      // keep cached
+    } catch (err) {
+      if (!signal.aborted) {
+        console.warn("ALERTS LIVE FETCH FAILED - KEEPING CACHE", err);
+      }
     } finally {
       if (!signal.aborted) setLoading(false);
     }

@@ -7,7 +7,9 @@ import { formatElapsed } from './liveData';
 function showError(fn: string, error: unknown) {
   const msg = error instanceof Error ? error.message : String((error as { message?: string })?.message ?? error);
   console.error(`[supabaseService] ${fn} ERROR:`, error);
-  Alert.alert(`Supabase Error — ${fn}`, msg);
+  // Never block TestFlight/production users with a popup for a background
+  // Supabase/network failure — only surface it as an alert during local dev.
+  if (__DEV__) Alert.alert(`Supabase Error — ${fn}`, msg);
 }
 
 const HAZARD_DISPLAY: Record<string, { emoji: string; label: string }> = {
@@ -123,13 +125,31 @@ export function normalizeReportForMap(report: unknown): UserReport | null {
   return normalized;
 }
 
+const HYPE_COUNT_TIMEOUT_MS = 8000;
+
+// `silent` is kept for call-site compatibility but no longer changes behavior:
+// getHypeCount never blocks the user with an alert — network/Supabase failures
+// always fall back to a count of 0 and are logged with console.warn only.
 export async function getHypeCount(spotId: string, spotType: 'surf' | 'hike', silent = false): Promise<number> {
+  void silent;
   try {
-    const result = await supabase.rpc('get_hype_count', { p_spot_id: spotId, p_spot_type: spotType });
-    if (result.error) { if (!silent) showError('getHypeCount', result.error); return 0; }
+    const timeout = new Promise<never>((_, reject) =>
+      setTimeout(() => reject(new Error('getHypeCount timed out')), HYPE_COUNT_TIMEOUT_MS),
+    );
+    const result = await Promise.race([
+      supabase.rpc('get_hype_count', { p_spot_id: spotId, p_spot_type: spotType }),
+      timeout,
+    ]);
+    if (result.error) {
+      console.warn('[supabaseService] getHypeCount ERROR:', result.error);
+      return 0;
+    }
     const val = Number(result.data ?? 0);
     return isNaN(val) ? 0 : val;
-  } catch { return 0; }
+  } catch (e) {
+    console.warn('[supabaseService] getHypeCount ERROR:', e);
+    return 0;
+  }
 }
 
 export async function addHype(
@@ -202,15 +222,26 @@ export async function submitReport(payload: ReportPayload): Promise<boolean> {
   } catch (e) { showError('submitReport (exception)', e); return false; }
 }
 
+const GET_ACTIVE_REPORTS_TIMEOUT_MS = 8000;
+
 export async function getActiveReports(spotId: string, spotType: 'surf' | 'hike'): Promise<UserReport[]> {
   const params = { p_spot_id: spotId, p_spot_type: spotType };
   console.log('[supabaseService] getActiveReports request:', params);
   try {
-    const result = await supabase.rpc('get_active_reports', params);
+    const timeout = new Promise<never>((_, reject) =>
+      setTimeout(() => reject(new Error('getActiveReports timed out')), GET_ACTIVE_REPORTS_TIMEOUT_MS),
+    );
+    const result = await Promise.race([supabase.rpc('get_active_reports', params), timeout]);
     console.log('[supabaseService] getActiveReports response:', JSON.stringify(result));
-    if (result.error) { showError('getActiveReports', result.error); return []; }
+    if (result.error) {
+      console.warn('[supabaseService] getActiveReports ERROR:', result.error);
+      return [];
+    }
     return ((result.data as Record<string, unknown>[]) ?? []).map(dbRowToUserReport);
-  } catch (e) { showError('getActiveReports (exception)', e); return []; }
+  } catch (e) {
+    console.warn('[supabaseService] getActiveReports ERROR:', e);
+    return [];
+  }
 }
 
 export async function confirmReport(reportId: string, userId: string): Promise<boolean> {
@@ -346,4 +377,110 @@ export async function getMyReports(userId: string): Promise<MyReport[]> {
       };
     });
   } catch (e) { showError('getMyReports (exception)', e); return []; }
+}
+
+// ── Local Chat (beach_chat_messages) ────────────────────────────────────────
+// Requires the `beach_chat_messages` table — see supabase/beach_chat_messages.sql.
+// If that table doesn't exist yet, every function here fails soft (empty list /
+// { success: false }) so the rest of the app is unaffected.
+
+export interface BeachChatMessage {
+  id: string;
+  spot_id: string;
+  message: string;
+  display_name: string | null;
+  user_id?: string | null;
+  created_at: string;
+}
+
+const GET_CHAT_MESSAGES_TIMEOUT_MS = 8000;
+const CHAT_MESSAGE_MAX_LEN = 180;
+
+function dbRowToBeachChatMessage(row: Record<string, unknown>): BeachChatMessage {
+  return {
+    id: String(row.id),
+    spot_id: String(row.spot_id ?? ''),
+    message: String(row.message ?? ''),
+    display_name: row.display_name != null ? String(row.display_name) : null,
+    user_id: row.user_id != null ? String(row.user_id) : null,
+    created_at: String(row.created_at ?? new Date().toISOString()),
+  };
+}
+
+export async function getBeachChatMessages(spotId: string, limit = 25): Promise<BeachChatMessage[]> {
+  const safeSpotId = typeof spotId === 'string' ? spotId.trim() : '';
+  if (!safeSpotId) return [];
+  try {
+    const timeout = new Promise<never>((_, reject) =>
+      setTimeout(() => reject(new Error('getBeachChatMessages timed out')), GET_CHAT_MESSAGES_TIMEOUT_MS),
+    );
+    const result = await Promise.race([
+      supabase
+        .from('beach_chat_messages')
+        .select('*')
+        .eq('spot_id', safeSpotId)
+        .order('created_at', { ascending: false })
+        .limit(limit),
+      timeout,
+    ]);
+    if (result.error) {
+      console.warn('[supabaseService] getBeachChatMessages ERROR:', result.error);
+      return [];
+    }
+    return ((result.data as Record<string, unknown>[]) ?? []).map(dbRowToBeachChatMessage);
+  } catch (e) {
+    console.warn('[supabaseService] getBeachChatMessages ERROR:', e);
+    return [];
+  }
+}
+
+// Small, non-invasive spam guard — not moderation, just keeps the MVP from
+// being an obvious spam target for a link-only or slur-only post.
+const CHAT_BANNED_WORDS = ['viagra', 'porn', 'xxx'];
+
+function looksLikeLinkOnlyMessage(message: string): boolean {
+  const hasUrl = /https?:\/\/\S+|www\.\S+/i.test(message);
+  if (!hasUrl) return false;
+  const withoutUrls = message.replace(/https?:\/\/\S+|www\.\S+/gi, '').trim();
+  return withoutUrls.length < 3;
+}
+
+function containsBannedWord(message: string): boolean {
+  const lower = message.toLowerCase();
+  return CHAT_BANNED_WORDS.some((w) => lower.includes(w));
+}
+
+export async function sendBeachChatMessage(params: {
+  spotId: string;
+  message: string;
+  displayName?: string | null;
+  userId?: string | null;
+}): Promise<{ success: boolean; error?: string }> {
+  const spotId = typeof params.spotId === 'string' ? params.spotId.trim() : '';
+  const message = typeof params.message === 'string' ? params.message.trim() : '';
+
+  if (!spotId) return { success: false, error: 'Missing beach.' };
+  if (!message) return { success: false, error: 'Message is empty.' };
+  if (message.length > CHAT_MESSAGE_MAX_LEN) return { success: false, error: 'Message is too long.' };
+  if (looksLikeLinkOnlyMessage(message)) return { success: false, error: 'Message looks like spam.' };
+  if (containsBannedWord(message)) return { success: false, error: 'Message not allowed.' };
+
+  const row = {
+    spot_id: spotId,
+    message,
+    display_name: params.displayName?.trim() || null,
+    user_id: params.userId ?? null,
+  };
+
+  try {
+    const { error } = await supabase.from('beach_chat_messages').insert(row);
+    if (error) {
+      console.warn('[supabaseService] sendBeachChatMessage ERROR:', error);
+      return { success: false, error: 'Could not send message.' };
+    }
+    return { success: true };
+  } catch (e) {
+    console.warn('[supabaseService] sendBeachChatMessage ERROR:', e);
+    return { success: false, error: 'Could not send message.' };
+  }
 }

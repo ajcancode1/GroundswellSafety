@@ -26,11 +26,14 @@ import {
   getCachedWeather,
   fetchAndCacheBuoyData,
   getCachedBuoyData,
+  fetchAndCacheSurfZoneForecast,
+  getCachedSurfZoneForecast,
   formatElapsed,
   wmoToCondition,
   LiveAlert,
   SpotWeather,
   BuoyData,
+  SurfZoneForecast,
 } from '../lib/liveData';
 import {
   submitReport,
@@ -75,12 +78,17 @@ export default function ExploreScreen() {
   const [buoyData, setBuoyData] = useState<BuoyData | null>(null);
   const [buoyLoading, setBuoyLoading] = useState(true);
 
+  const [surfZoneData, setSurfZoneData] = useState<Record<string, SurfZoneForecast>>({});
+  const [surfZoneTs, setSurfZoneTs] = useState<number | null>(null);
+  const [surfZoneLoading, setSurfZoneLoading] = useState(false);
+
   const [dbReports, setDbReports] = useState<UserReport[]>([]);
   const [isRefreshing, setIsRefreshing] = useState(false);
 
   const alertTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const weatherTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const buoyTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const surfZoneTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const appStateRef = useRef(AppState.currentState);
 
   const loadAlerts = useCallback(async (signal?: AbortSignal) => {
@@ -169,6 +177,39 @@ export default function ExploreScreen() {
     }
   }, []);
 
+  const loadSurfZoneData = useCallback(async (signal?: AbortSignal) => {
+    if (signal?.aborted) return;
+
+    setSurfZoneLoading(true);
+
+    try {
+      const cachedResult = await getCachedSurfZoneForecast();
+
+      if (
+        cachedResult.data &&
+        Object.keys(cachedResult.data).length > 0 &&
+        !signal?.aborted
+      ) {
+        setSurfZoneData(cachedResult.data);
+        setSurfZoneTs(cachedResult.ts);
+        setSurfZoneLoading(false);
+      }
+
+      const fresh = await fetchAndCacheSurfZoneForecast(signal);
+
+      if (fresh && Object.keys(fresh).length > 0 && !signal?.aborted) {
+        setSurfZoneData(fresh);
+        setSurfZoneTs(Date.now());
+      }
+    } catch {
+      // Keep existing cached/current/static data.
+    } finally {
+      if (!signal?.aborted) {
+        setSurfZoneLoading(false);
+      }
+    }
+  }, []);
+
   const loadReports = useCallback(async (signal?: AbortSignal) => {
     if (signal?.aborted) return;
     console.log("SURF REPORT REFRESH START");
@@ -254,6 +295,9 @@ export default function ExploreScreen() {
       const buoyId = setTimeout(() => {
         if (!signal.aborted) loadBuoyData(signal);
       }, 3000);
+      const surfZoneId = setTimeout(() => {
+        if (!signal.aborted) loadSurfZoneData(signal);
+      }, 3500);
       const alertsId = setTimeout(() => {
         if (!signal.aborted) loadAlerts(signal);
       }, 4000);
@@ -261,6 +305,7 @@ export default function ExploreScreen() {
       if (!alertTimerRef.current) alertTimerRef.current = setInterval(() => loadAlerts(), ALERT_REFRESH_MS);
       if (!weatherTimerRef.current) weatherTimerRef.current = setInterval(() => loadWeather('all'), WEATHER_REFRESH_MS);
       if (!buoyTimerRef.current) buoyTimerRef.current = setInterval(() => loadBuoyData(), BUOY_REFRESH_MS);
+      if (!surfZoneTimerRef.current) surfZoneTimerRef.current = setInterval(() => loadSurfZoneData(), BUOY_REFRESH_MS);
 
       return () => {
         controller.abort();
@@ -268,12 +313,14 @@ export default function ExploreScreen() {
         clearTimeout(weatherOtherId);
         clearTimeout(reportsId);
         clearTimeout(buoyId);
+        clearTimeout(surfZoneId);
         clearTimeout(alertsId);
         if (alertTimerRef.current) { clearInterval(alertTimerRef.current); alertTimerRef.current = null; }
         if (weatherTimerRef.current) { clearInterval(weatherTimerRef.current); weatherTimerRef.current = null; }
         if (buoyTimerRef.current) { clearInterval(buoyTimerRef.current); buoyTimerRef.current = null; }
+        if (surfZoneTimerRef.current) { clearInterval(surfZoneTimerRef.current); surfZoneTimerRef.current = null; }
       };
-    }, [loadAlerts, loadWeather, loadReports, loadBuoyData]),
+    }, [loadAlerts, loadWeather, loadReports, loadBuoyData, loadSurfZoneData]),
   );
 
   useEffect(() => {
@@ -288,20 +335,30 @@ export default function ExploreScreen() {
 
   const handleRefresh = useCallback(async () => {
     setIsRefreshing(true);
-    await Promise.all([loadAlerts(), loadWeather('all'), loadReports(), loadBuoyData()]);
+    await Promise.all([
+      loadAlerts(),
+      loadWeather('all'),
+      loadReports(),
+      loadBuoyData(),
+      loadSurfZoneData(),
+    ]);
     setIsRefreshing(false);
-  }, [loadAlerts, loadWeather, loadReports, loadBuoyData]);
+  }, [loadAlerts, loadWeather, loadReports, loadBuoyData, loadSurfZoneData]);
 
   const liveSurfSpots: SurfSpot[] = useMemo(() => {
     const updatedLabel = weatherTs ? formatElapsed(weatherTs) : null;
-    const waveHeight = buoyLoading && !buoyData ? 'Fetching...' : buoyData ? buoyData.waveHeight : 'No buoy data';
-    const waterTemp = buoyData ? buoyData.waterTemp : null;
+    const buoyWaterTemp = buoyData ? buoyData.waterTemp : null;
     return SURF_SPOTS.map(spot => {
       const w = spotWeather[spot.id];
+      const z = surfZoneData[spot.id];
+      const fallbackWaveHeight = buoyLoading && !buoyData ? 'Fetching...' : buoyData ? buoyData.waveHeight : spot.waveHeight;
       return {
         ...spot,
-        waveHeight,
-        waterTemp: waterTemp ?? spot.waterTemp,
+        waveHeight: z?.waveHeight ?? fallbackWaveHeight,
+        waterTemp: z?.waterTemp ?? buoyWaterTemp ?? spot.waterTemp,
+        tide: z?.tide ?? spot.tide,
+        tideDirection: z?.tideDirection ?? spot.tideDirection,
+        ripCurrentRisk: z?.ripCurrentRisk ?? spot.ripCurrentRisk,
         swellDirection: buoyData ? buoyData.swellDirection : spot.swellDirection,
         swellPeriod: buoyData ? buoyData.period : undefined,
         windSpeed: w ? w.windSpeed : spot.windSpeed,
@@ -309,7 +366,7 @@ export default function ExploreScreen() {
         lastUpdated: updatedLabel ?? spot.lastUpdated,
       };
     });
-  }, [spotWeather, weatherTs, buoyData, buoyLoading]);
+  }, [spotWeather, weatherTs, buoyData, buoyLoading, surfZoneData]);
 
   const liveHikeTrails: HikeTrail[] = useMemo(() => {
     const updatedLabel = weatherTs ? formatElapsed(weatherTs) : null;

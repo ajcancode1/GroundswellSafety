@@ -35,7 +35,23 @@
       "WebFetch(domain:storage.googleapis.com)",
       "Bash(npx expo-doctor *)",
       "Bash(git commit *)",
-      "Bash(eas build:logs bdd6d05b-a004-4ce8-8712-327d2257d43e)"
+      "Bash(eas build:logs bdd6d05b-a004-4ce8-8712-327d2257d43e)",
+      "Bash(npx eas *)",
+      "Read(//Users/anthony/Downloads/**)",
+      "Bash(sips -c 200 900 -o /private/tmp/claude-501/-Users-anthony-groundswell/7e10c12b-d5a3-43fc-9651-db32343235c8/scratchpad/pill_crop.png --cropOffset 1040 0 \"Screenshot 2026-07-03 at 3.12.26 PM.png\")",
+      "Bash(sips *)",
+      "Bash(xcrun simctl *)",
+      "Bash(file /Users/anthony/groundswell/dist/_expo/static/js/ios/*.hbc)",
+      "Bash(eas --version)",
+      "Bash(eas whoami *)",
+      "Bash(eas update:list --branch preview --limit 5 --non-interactive)",
+      "Bash(eas channel:list --non-interactive)",
+      "Bash(eas build:list --platform ios --limit 5 --non-interactive)",
+      "Bash(npx eas-cli *)",
+      "Bash(eas submission:list --platform ios --limit 3 --non-interactive)",
+      "Bash(eas update:list *)",
+      "Bash(curl -sL --max-time 15 -A \"\\(Groundswell App, app@groundswell.surf\\)\" 'https://tgftp.nws.noaa.gov/data/raw/fz/fzus51.kokx.srf.okx.txt')",
+      "Read(//tmp/**)"
     ]
   }
 }

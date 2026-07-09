@@ -10,3 +10,5 @@ export const WEATHER_REFRESH_MS = 30 * 60 * 1000;
 export const BUOY_REFRESH_MS = 30 * 60 * 1000;
 
 export const NOAA_BUOY_44025 = 'https://www.ndbc.noaa.gov/data/realtime2/44025.txt';
+
+export const NWS_OKX_SURF_ZONE_FORECAST = 'https://tgftp.nws.noaa.gov/data/raw/fz/fzus51.kokx.srf.okx.txt';

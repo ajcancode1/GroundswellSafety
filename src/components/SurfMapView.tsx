@@ -23,6 +23,7 @@ import { formatTimeUntilExpiry, getTimeUntilExpiry } from '../utils/reportExpiry
 import { colors } from '../theme/colors';
 import { useAuth } from '../context/AuthContext';
 import { getHypeCount, addHype, deleteReport, normalizeReportForMap } from '../lib/supabaseService';
+import BeachLocalChat from './BeachLocalChat';
 
 const OCEAN_MAP_STYLE = [
   { elementType: 'geometry', stylers: [{ color: '#0d1b2a' }] },
@@ -129,6 +130,11 @@ const COMPASS_ARROW: Record<string, string> = {
 // When true: report markers use custom emoji child views (stable, tracksViewChanges=false).
 // When false: falls back to native default pin with title/description.
 const USE_SAFE_SURF_REPORT_MARKERS = true;
+
+// When false: surf report markers are not rendered on the map at all — reports still load
+// and are shown in the selected beach's Community Reports section in the drawer instead.
+// Set to true to restore the old behavior of plotting individual report pins on the map.
+const SHOW_SURF_REPORT_MARKERS_ON_MAP = false;
 
 // EMERGENCY FLAG (master) — when true, EVERY Marker in SurfMapView renders native-only (no custom children).
 // Covers spot markers, report/hazard markers, swell arrows, and user location.
@@ -383,6 +389,11 @@ function SurfMapView({ spots, userReports, onDropReport, onConfirmReport, focusS
     onFocusHandled?.();
   }, [focusSpotId]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  const selectedSpotReports = useMemo(
+    () => (selectedSpot ? activeReports.filter(r => r.spotId === selectedSpot.id) : []),
+    [activeReports, selectedSpot],
+  );
+
   const reportCountBySpot = useMemo(() => {
     const counts: Record<string, number> = {};
     for (const r of activeReports) {
@@ -565,8 +576,11 @@ function SurfMapView({ spots, userReports, onDropReport, onConfirmReport, focusS
             );
           })}
 
-          {/* Individual hazard markers — only when zoomed in */}
-          {mapReady && !isClustered && (() => {
+          {/* Individual hazard markers — only when zoomed in.
+              Guarded behind SHOW_SURF_REPORT_MARKERS_ON_MAP (currently false): report markers
+              cluttered the map and felt slow, so reports now surface in the selected beach's
+              Community Reports section in the drawer instead. Code preserved to re-enable. */}
+          {mapReady && !isClustered && SHOW_SURF_REPORT_MARKERS_ON_MAP && (() => {
             const rawCount = offsetReports.length;
             const validReports = offsetReports.filter(({ report, coordinate }) => {
               if (!report.id) { console.warn('SKIPPING INVALID SURF REPORT MARKER', report); return false; }
@@ -681,7 +695,7 @@ function SurfMapView({ spots, userReports, onDropReport, onConfirmReport, focusS
         }
         alwaysBounceVertical
         showsVerticalScrollIndicator={false}
-        scrollEnabled={false}
+        scrollEnabled={drawerTab === 'spots' && !!selectedSpot}
       >
         <ScrollView
           horizontal
@@ -711,12 +725,97 @@ function SurfMapView({ spots, userReports, onDropReport, onConfirmReport, focusS
         </ScrollView>
 
         {drawerTab === 'spots' && (
+          <>
+          {selectedSpot && (
+            <View style={styles.selectedBeachPanel}>
+              <View style={styles.selectedBeachHeaderRow}>
+                <Text style={styles.selectedBeachName} numberOfLines={1}>{selectedSpot.name}</Text>
+                <Text style={styles.selectedBeachUpdated}>Updated {selectedSpot.lastUpdated}</Text>
+              </View>
+
+              <View style={styles.selectedBeachStatsRow}>
+                <View style={styles.selectedBeachStat}>
+                  <Text style={styles.selectedBeachStatLabel}>Wave Height</Text>
+                  <Text style={styles.selectedBeachStatValue}>{selectedSpot.waveHeight}</Text>
+                </View>
+                <View style={styles.selectedBeachStat}>
+                  <Text style={styles.selectedBeachStatLabel}>Wind</Text>
+                  <Text style={styles.selectedBeachStatValue}>
+                    {selectedSpot.windSpeed} {selectedSpot.windDirection}
+                  </Text>
+                </View>
+                <View style={styles.selectedBeachStat}>
+                  <Text style={styles.selectedBeachStatLabel}>Water Temp</Text>
+                  <Text style={styles.selectedBeachStatValue}>{selectedSpot.waterTemp}</Text>
+                </View>
+                <View style={styles.selectedBeachStat}>
+                  <Text style={styles.selectedBeachStatLabel}>Rip Risk</Text>
+                  <Text
+                    style={[
+                      styles.selectedBeachStatValue,
+                      { color: RIP_COLORS[selectedSpot.ripCurrentRisk as keyof typeof RIP_COLORS] ?? colors.text },
+                    ]}
+                  >
+                    {selectedSpot.ripCurrentRisk.toUpperCase()}
+                  </Text>
+                </View>
+              </View>
+
+              <TouchableOpacity
+                style={styles.selectedBeachReportBtn}
+                onPress={() => onDropReport(selectedSpot.id)}
+                activeOpacity={0.85}
+              >
+                <Text style={styles.selectedBeachReportBtnText}>Drop Report</Text>
+              </TouchableOpacity>
+
+              <View style={styles.communitySection}>
+                <Text style={styles.communitySectionTitle}>Community Reports</Text>
+                <Text style={styles.communitySectionHelper}>
+                  User-submitted reports, not official alerts.
+                </Text>
+                {selectedSpotReports.length === 0 ? (
+                  <Text style={styles.communityEmptyText}>No community reports for this beach yet.</Text>
+                ) : (
+                  selectedSpotReports.map((r) => {
+                    const expiryText = formatTimeUntilExpiry(r);
+                    const srcLabel = r.source ? SOURCE_LABEL[r.source] : null;
+                    const srcColor = r.source ? SOURCE_COLOR[r.source] : colors.textMuted;
+                    return (
+                      <View key={r.id} style={styles.communityReportRow}>
+                        <Text style={styles.communityReportEmoji}>{r.emoji}</Text>
+                        <View style={styles.communityReportBody}>
+                          <Text style={styles.communityReportLabel}>{r.label}</Text>
+                          {r.note ? (
+                            <Text style={styles.communityReportNote} numberOfLines={2}>{r.note}</Text>
+                          ) : null}
+                          <View style={styles.communityReportMetaRow}>
+                            {srcLabel && (
+                              <Text style={[styles.communityReportSource, { color: srcColor }]}>{srcLabel}</Text>
+                            )}
+                            {expiryText && (
+                              <Text style={styles.communityReportExpiry}>{expiryText}</Text>
+                            )}
+                          </View>
+                        </View>
+                      </View>
+                    );
+                  })
+                )}
+              </View>
+
+              <View style={styles.localChatSection}>
+                <BeachLocalChat spotId={selectedSpot.id} spotName={selectedSpot.name} />
+              </View>
+            </View>
+          )}
+
           <ScrollView
             ref={cardScrollRef}
             horizontal
             showsHorizontalScrollIndicator={false}
             contentContainerStyle={styles.cardListContent}
-            style={styles.cardList}
+            style={styles.cardListFixed}
           >
             {spots.map((spot, idx) => {
               const isSelected = spot.id === selectedSpot?.id;
@@ -762,6 +861,7 @@ function SurfMapView({ spots, userReports, onDropReport, onConfirmReport, focusS
               );
             })}
           </ScrollView>
+          </>
         )}
 
         {drawerTab === 'hazards' && (
@@ -1112,6 +1212,11 @@ const styles = StyleSheet.create({
   cardList: {
     flex: 1,
   },
+  // Fixed (not flex:1) height for the spots-tab card carousel — it now sits above the
+  // selected beach panel, and two flex:1 siblings inside a ScrollView won't share space.
+  cardListFixed: {
+    height: 190,
+  },
   cardListContent: {
     paddingHorizontal: 14,
     paddingBottom: 10,
@@ -1356,5 +1461,136 @@ const styles = StyleSheet.create({
     fontSize: 11,
     fontFamily: 'DMSans_400Regular',
     marginTop: 2,
+  },
+
+  // Selected beach panel — official/live data for the tapped beach pin
+  selectedBeachPanel: {
+    marginHorizontal: 14,
+    marginTop: 12,
+    padding: 14,
+    backgroundColor: '#0b1a2e',
+    borderRadius: 14,
+    borderWidth: 1.5,
+    borderColor: colors.border,
+  },
+  selectedBeachHeaderRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginBottom: 12,
+    gap: 8,
+  },
+  selectedBeachName: {
+    flex: 1,
+    color: colors.text,
+    fontSize: 16,
+    fontFamily: 'DMSans_700Bold',
+  },
+  selectedBeachUpdated: {
+    color: colors.textMuted,
+    fontSize: 10,
+    fontFamily: 'DMSans_400Regular',
+  },
+  selectedBeachStatsRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 10,
+    marginBottom: 12,
+  },
+  selectedBeachStat: {
+    minWidth: '45%',
+  },
+  selectedBeachStatLabel: {
+    color: colors.textMuted,
+    fontSize: 10,
+    fontFamily: 'DMSans_500Medium',
+    marginBottom: 2,
+  },
+  selectedBeachStatValue: {
+    color: colors.text,
+    fontSize: 14,
+    fontFamily: 'DMSans_700Bold',
+  },
+  selectedBeachReportBtn: {
+    backgroundColor: colors.accent,
+    borderRadius: 10,
+    paddingVertical: 10,
+    alignItems: 'center',
+    marginBottom: 14,
+  },
+  selectedBeachReportBtnText: {
+    color: '#fff',
+    fontSize: 13,
+    fontFamily: 'DMSans_700Bold',
+  },
+
+  // Community Reports — visually distinct (dashed border, muted background) from the
+  // official/live stats above so users don't mistake crowdsourced reports for alerts.
+  communitySection: {
+    borderTopWidth: 1,
+    borderTopColor: colors.border,
+    borderStyle: 'dashed',
+    paddingTop: 12,
+    marginBottom: 14,
+  },
+  communitySectionTitle: {
+    color: colors.text,
+    fontSize: 13,
+    fontFamily: 'DMSans_700Bold',
+    marginBottom: 2,
+  },
+  communitySectionHelper: {
+    color: colors.textMuted,
+    fontSize: 10,
+    fontFamily: 'DMSans_400Regular',
+    marginBottom: 10,
+  },
+  communityEmptyText: {
+    color: colors.textMuted,
+    fontSize: 12,
+    fontFamily: 'DMSans_400Regular',
+  },
+  communityReportRow: {
+    flexDirection: 'row',
+    gap: 10,
+    paddingVertical: 8,
+    borderTopWidth: 1,
+    borderTopColor: 'rgba(255,255,255,0.06)',
+  },
+  communityReportEmoji: {
+    fontSize: 20,
+  },
+  communityReportBody: {
+    flex: 1,
+  },
+  communityReportLabel: {
+    color: colors.text,
+    fontSize: 12,
+    fontFamily: 'DMSans_700Bold',
+  },
+  communityReportNote: {
+    color: colors.textSecondary,
+    fontSize: 11,
+    fontFamily: 'DMSans_400Regular',
+    marginTop: 2,
+  },
+  communityReportMetaRow: {
+    flexDirection: 'row',
+    gap: 8,
+    marginTop: 4,
+  },
+  communityReportSource: {
+    fontSize: 10,
+    fontFamily: 'DMSans_500Medium',
+  },
+  communityReportExpiry: {
+    color: colors.textMuted,
+    fontSize: 10,
+    fontFamily: 'DMSans_400Regular',
+  },
+
+  // Local Chat — wrapper for BeachLocalChat, which owns its own internal styles.
+  localChatSection: {
+    paddingTop: 2,
   },
 });

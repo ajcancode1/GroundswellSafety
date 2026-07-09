@@ -1,5 +1,5 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { NOAA_ZONE_ALERTS, OPEN_METEO_BASE, NOAA_BUOY_44025 } from './config';
+import { NOAA_ZONE_ALERTS, OPEN_METEO_BASE, NOAA_BUOY_44025, NWS_OKX_SURF_ZONE_FORECAST } from './config';
 
 export interface LiveAlert {
   id: string;
@@ -55,23 +55,20 @@ function formatAlertTime(dateStr: string): string {
 }
 
 async function fetchNOAAFeatures(url: string, signal?: AbortSignal): Promise<any[]> {
-  try {
-    const res = await fetch(url, {
-      signal,
-      headers: {
-        'User-Agent': '(Groundswell App, app@groundswell.surf)',
-        Accept: 'application/geo+json',
-      },
-    });
-    if (!res.ok) return [];
-    const json = await res.json();
-    return Array.isArray(json.features) ? json.features : [];
-  } catch {
-    return [];
-  }
+  const res = await fetch(url, {
+    signal,
+    headers: {
+      'User-Agent': '(Groundswell App, app@groundswell.surf)',
+      Accept: 'application/geo+json',
+    },
+  });
+  if (!res.ok) throw new Error(`NWS API error: ${res.status}`);
+  const json = await res.json();
+  return Array.isArray(json.features) ? json.features : [];
 }
 
 export async function fetchAndCacheAlerts(signal?: AbortSignal): Promise<LiveAlert[]> {
+  console.log("ALERTS LIVE FETCH START");
   const features = await fetchNOAAFeatures(NOAA_ZONE_ALERTS, signal);
 
   const seen = new Set<string>();
@@ -95,12 +92,19 @@ export async function fetchAndCacheAlerts(signal?: AbortSignal): Promise<LiveAle
     });
   }
 
+  console.log("ALERTS LIVE FETCH COMPLETE", alerts.length);
   console.log("ALERTS SOURCE", "NWS New York / api.weather.gov (ANZ335,ANZ338,ANZ331,ANZ332,ANZ340,ANZ350,ANZ353,ANZ355)", alerts.length);
   console.log("ALERTS LAST UPDATED", new Date().toISOString());
 
   if (alerts.length > 0) {
     await AsyncStorage.multiSet([
       [CACHE_ALERTS, JSON.stringify(alerts)],
+      [CACHE_ALERTS_TS, String(Date.now())],
+    ]);
+  } else {
+    console.log("ALERTS NO ACTIVE ALERTS - CLEARING STALE CACHE");
+    await AsyncStorage.multiSet([
+      [CACHE_ALERTS, JSON.stringify([])],
       [CACHE_ALERTS_TS, String(Date.now())],
     ]);
   }
@@ -254,4 +258,172 @@ export function wmoToCondition(code: number | undefined): 'Dry' | 'Muddy' | 'Icy
   if (code >= 71 && code <= 77) return 'Icy';
   if ((code >= 51 && code <= 67) || (code >= 80 && code <= 82)) return 'Muddy';
   return 'Dry';
+}
+
+// ── NWS OKX Surf Zone Forecast ────────────────────────────────────────────
+// Plain-text zone forecast (not JSON). Parsing is best-effort: any failure or
+// missing field simply leaves that field undefined so callers fall back to
+// buoy/static data. This must never throw and must never affect the Alerts
+// page or hazards/rating fields.
+
+export type SurfZoneId = 'NYZ178' | 'NYZ179' | 'NYZ080' | 'NYZ081';
+
+export interface SurfZoneForecast {
+  zoneId: SurfZoneId;
+  ripCurrentRisk?: 'low' | 'medium' | 'high';
+  waveHeight?: string;
+  waterTemp?: string;
+  tide?: string;
+  tideDirection?: 'rising' | 'falling' | 'high' | 'low';
+  weatherText?: string;
+  windText?: string;
+}
+
+export const SURF_SPOT_TO_NWS_ZONE: Record<string, SurfZoneId> = {
+  rockaway: 'NYZ178',
+  long_beach: 'NYZ179',
+  jones_beach: 'NYZ179',
+  tobay: 'NYZ179',
+  gilgo: 'NYZ080',
+  robert_moses: 'NYZ080',
+  ditch_plains: 'NYZ081',
+};
+
+const CACHE_SURF_ZONE = 'gs_okx_surf_zone_v1';
+const CACHE_SURF_ZONE_TS = 'gs_okx_surf_zone_ts_v1';
+
+function mapRipRisk(raw: string | undefined): 'low' | 'medium' | 'high' | undefined {
+  if (!raw) return undefined;
+  const key = raw.trim().toLowerCase().replace(/\.+$/, '');
+  if (key.startsWith('low')) return 'low';
+  if (key.startsWith('moderate')) return 'medium';
+  if (key.startsWith('high')) return 'high';
+  return undefined;
+}
+
+function inferTideDirection(tideText: string | undefined): 'rising' | 'falling' | 'high' | 'low' | undefined {
+  if (!tideText) return undefined;
+  const match = tideText.match(/\b(Low|High)\b/i);
+  if (!match) return undefined;
+  return match[1].toLowerCase() === 'high' ? 'rising' : 'falling';
+}
+
+function cleanFieldValue(v: string): string {
+  return v.replace(/\.+\s*$/, '').trim();
+}
+
+function parseOkxSurfZoneForecast(text: string): Record<SurfZoneId, SurfZoneForecast> {
+  const result: Partial<Record<SurfZoneId, SurfZoneForecast>> = {};
+  try {
+    if (!text || typeof text !== 'string') return result as Record<SurfZoneId, SurfZoneForecast>;
+
+    const knownZones: SurfZoneId[] = ['NYZ178', 'NYZ179', 'NYZ080', 'NYZ081'];
+    const blocks = text.split(/\n(?=NYZ\d{3}-)/);
+
+    for (const block of blocks) {
+      const headerMatch = block.match(/^(NYZ\d{3})-/);
+      if (!headerMatch) continue;
+      const zoneId = headerMatch[1] as SurfZoneId;
+      if (!knownZones.includes(zoneId)) continue;
+
+      const todayMatch = block.match(/\.TODAY\.\.\.[\s\S]*?(?=\n\.[A-Z]+\.\.\.|\n&&|$)/);
+      if (!todayMatch) continue;
+
+      const forecast: SurfZoneForecast = { zoneId };
+      let currentField: 'weatherText' | 'windText' | null = null;
+      let inTides = false;
+      const tideLines: string[] = [];
+
+      for (const rawLine of todayMatch[0].split('\n')) {
+        const line = rawLine.trim();
+        if (!line) { inTides = false; currentField = null; continue; }
+
+        if (/^Tides\.*$/i.test(line)) { inTides = true; currentField = null; continue; }
+        if (/^Sunrise/i.test(line) || /^Sunset/i.test(line)) { inTides = false; currentField = null; continue; }
+
+        if (inTides) {
+          tideLines.push(line.replace(/^[A-Za-z .'-]+?\.{2,}\s*/, ''));
+          continue;
+        }
+
+        const fieldMatch = line.match(/^([A-Za-z][A-Za-z0-9 *]*?)\.{2,}\s*(.*)$/);
+        if (fieldMatch) {
+          const label = fieldMatch[1].replace(/\*/g, '').trim().toLowerCase();
+          const value = cleanFieldValue(fieldMatch[2]);
+          currentField = null;
+          if (label === 'rip current risk') {
+            forecast.ripCurrentRisk = mapRipRisk(value);
+          } else if (label === 'surf height' && value) {
+            forecast.waveHeight = value;
+          } else if (label === 'surf temperature' && value) {
+            forecast.waterTemp = value;
+          } else if (label === 'weather' && value) {
+            forecast.weatherText = value;
+            currentField = 'weatherText';
+          } else if (label === 'winds' && value) {
+            forecast.windText = value;
+            currentField = 'windText';
+          }
+          continue;
+        }
+
+        if (currentField) {
+          forecast[currentField] = `${forecast[currentField] ?? ''} ${line}`.trim();
+        }
+      }
+
+      if (tideLines.length > 0) {
+        const tideText = cleanFieldValue(tideLines.join(' ').replace(/\s+/g, ' '));
+        const wordMatch = tideText.match(/\b(Low|High)\b/i);
+        if (wordMatch) {
+          const word = wordMatch[1][0].toUpperCase() + wordMatch[1].slice(1).toLowerCase();
+          forecast.tide = `${word} — ${word === 'High' ? 'Rising' : 'Falling'}`;
+          forecast.tideDirection = inferTideDirection(tideText);
+        }
+      }
+
+      result[zoneId] = forecast;
+    }
+  } catch {
+    return {} as Record<SurfZoneId, SurfZoneForecast>;
+  }
+  return result as Record<SurfZoneId, SurfZoneForecast>;
+}
+
+export async function fetchAndCacheSurfZoneForecast(signal?: AbortSignal): Promise<Record<string, SurfZoneForecast>> {
+  try {
+    const res = await fetch(NWS_OKX_SURF_ZONE_FORECAST, {
+      signal,
+      headers: { 'User-Agent': '(Groundswell App, app@groundswell.surf)' },
+    });
+    if (!res.ok) return {};
+    const text = await res.text();
+    const zoneData = parseOkxSurfZoneForecast(text);
+    if (!zoneData || Object.keys(zoneData).length === 0) return {};
+
+    const spotData: Record<string, SurfZoneForecast> = {};
+    for (const [spotId, zoneId] of Object.entries(SURF_SPOT_TO_NWS_ZONE)) {
+      const z = zoneData[zoneId];
+      if (z) spotData[spotId] = z;
+    }
+    if (Object.keys(spotData).length === 0) return {};
+
+    await AsyncStorage.multiSet([
+      [CACHE_SURF_ZONE, JSON.stringify(spotData)],
+      [CACHE_SURF_ZONE_TS, String(Date.now())],
+    ]);
+    return spotData;
+  } catch {
+    return {};
+  }
+}
+
+export async function getCachedSurfZoneForecast(): Promise<{ data: Record<string, SurfZoneForecast>; ts: number | null }> {
+  const results = await AsyncStorage.multiGet([CACHE_SURF_ZONE, CACHE_SURF_ZONE_TS]);
+  const raw = results[0][1];
+  const tsRaw = results[1][1];
+  return {
+    data: raw ? (JSON.parse(raw) as Record<string, SurfZoneForecast>) : {},
+    ts: tsRaw ? parseInt(tsRaw, 10) : null,
+  };
 }
