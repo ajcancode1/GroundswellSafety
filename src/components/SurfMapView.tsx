@@ -27,6 +27,8 @@ import { colors } from '../theme/colors';
 import { useAuth } from '../context/AuthContext';
 import { getHypeCount, addHype, deleteReport, normalizeReportForMap } from '../lib/supabaseService';
 import BeachLocalChat from './BeachLocalChat';
+import ReportBlockMenu from './ReportBlockMenu';
+import TideScheduleCard from './TideScheduleCard';
 
 const OCEAN_MAP_STYLE = [
   { elementType: 'geometry', stylers: [{ color: '#0d1b2a' }] },
@@ -49,11 +51,17 @@ const OCEAN_MAP_STYLE = [
   { featureType: 'landscape', elementType: 'geometry', stylers: [{ color: '#0f1e35' }] },
 ];
 
+// `rating` is static seed data (never live-enriched — see ExploreScreen's
+// liveSurfSpots), so color-coding map pins by it read as a live quality/
+// safety signal (green = pumping/good, red = poor/avoid) that isn't backed
+// by any real current reading. All beach pins now share one neutral,
+// informational color; tapping a pin still shows the beach's name and its
+// real (live-or-unavailable) wave height, unchanged.
 const RATING_COLORS: Record<SurfRating, string> = {
-  PUMPING: '#00c896',
-  FAIR: '#f0a500',
-  POOR: '#e03b2f',
-  CLOSED: '#5a6a7e',
+  PUMPING: '#4a9eff',
+  FAIR: '#4a9eff',
+  POOR: '#4a9eff',
+  CLOSED: '#4a9eff',
 };
 
 const RIP_COLORS = { low: '#1a9e75', medium: '#e6a817', high: '#e03b2f' };
@@ -92,9 +100,13 @@ function normalizeSurfSpotForMap(spot: SurfSpot | null | undefined): SurfSpot | 
     return null;
   }
   const validRatings: SurfRating[] = ['PUMPING', 'FAIR', 'POOR', 'CLOSED'];
-  const validTideDir = ['rising', 'falling', 'high', 'low'] as const;
+  // 'unavailable' must be a valid landing value here — without it, a spot
+  // that legitimately has no live tide/rip-risk reading this cycle would get
+  // silently coerced to 'low', fabricating a specific (and falsely reassuring)
+  // reading out of an absence of data.
+  const validTideDir = ['rising', 'falling', 'high', 'low', 'unavailable'] as const;
   const validCrowdLevel = ['light', 'moderate', 'packed'] as const;
-  const validRipRisk = ['low', 'medium', 'high'] as const;
+  const validRipRisk = ['low', 'medium', 'high', 'unavailable'] as const;
   return {
     ...spot,
     id,
@@ -105,9 +117,9 @@ function normalizeSurfSpotForMap(spot: SurfSpot | null | undefined): SurfSpot | 
     windDirection: spot.windDirection != null ? String(spot.windDirection) : '—',
     waterTemp: spot.waterTemp != null ? String(spot.waterTemp) : '—',
     tide: spot.tide != null ? String(spot.tide) : '—',
-    tideDirection: validTideDir.includes(spot.tideDirection as any) ? spot.tideDirection : 'low',
+    tideDirection: validTideDir.includes(spot.tideDirection as any) ? spot.tideDirection : 'unavailable',
     crowdLevel: validCrowdLevel.includes(spot.crowdLevel as any) ? spot.crowdLevel : 'light',
-    ripCurrentRisk: validRipRisk.includes(spot.ripCurrentRisk as any) ? spot.ripCurrentRisk : 'low',
+    ripCurrentRisk: validRipRisk.includes(spot.ripCurrentRisk as any) ? spot.ripCurrentRisk : 'unavailable',
     rating: validRatings.includes(spot.rating) ? spot.rating : 'POOR',
     lastUpdated: spot.lastUpdated != null ? String(spot.lastUpdated) : '',
     hypeCount: typeof spot.hypeCount === 'number' ? spot.hypeCount : 0,
@@ -116,6 +128,28 @@ function normalizeSurfSpotForMap(spot: SurfSpot | null | undefined): SurfSpot | 
       longitude: spot.coordinate.longitude,
     },
   };
+}
+
+// Display-only formatter for the beach-card wave-height readout — condenses verbose
+// live values ("Around 1 foot") into compact form ("1 ft") without touching the
+// underlying spot.waveHeight data. Never throws: any value it can't parse is
+// returned unchanged so unknown/unavailable strings still render safely.
+function formatWaveHeightDisplay(raw: string | null | undefined): string {
+  if (raw == null) return '—';
+  const value = String(raw).trim();
+  if (!value) return '—';
+
+  const rangeMatch = value.match(/(\d+(?:\.\d+)?)\s*(?:-|–|—|to)\s*(\d+(?:\.\d+)?)/i);
+  if (rangeMatch) {
+    return `${rangeMatch[1]}–${rangeMatch[2]} ft`;
+  }
+
+  const singleMatch = value.match(/(\d+(?:\.\d+)?)/);
+  if (singleMatch) {
+    return `${singleMatch[1]} ft`;
+  }
+
+  return value;
 }
 
 const SWELL_POSITIONS = [
@@ -155,7 +189,7 @@ const CARD_GAP = 10;
 // Draggable beach-hub sheet — two snap points, sized as a ratio of the measured
 // container height so behavior stays consistent across iPhone screen sizes.
 const SHEET_COLLAPSED_RATIO = 0.40; // matches the hub's original ~40% split with the map
-const SHEET_EXPANDED_RATIO = 0.80; // leaves a peek of map visible, stays clear of the tab bar
+const SHEET_EXPANDED_RATIO = 0.89; // opens tall enough for full content; small map/header peek stays visible
 const SHEET_MIN_COLLAPSED_HEIGHT = 200;
 const INITIAL_CONTAINER_HEIGHT_GUESS = Dimensions.get('window').height * 0.6;
 
@@ -207,7 +241,7 @@ interface Props {
 }
 
 function SurfMapView({ spots, userReports, onDropReport, onConfirmReport, focusSpotId, onFocusHandled, onRefresh, refreshing }: Props) {
-  const { user, sessionId } = useAuth();
+  const { user, sessionId, blockedUserIds } = useAuth();
   const insets = useSafeAreaInsets();
   const mapRef = useRef<MapView>(null);
   const cardScrollRef = useRef<ScrollView>(null);
@@ -363,9 +397,12 @@ function SurfMapView({ spots, userReports, onDropReport, onConfirmReport, focusS
           console.warn("SURF REPORT HIDDEN", r.id, "deleted by user this session");
           return false;
         }
+        if (r.userId && blockedUserIds.has(r.userId)) {
+          return false;
+        }
         return true;
       }),
-    [userReports, deletedIds],
+    [userReports, deletedIds, blockedUserIds],
   );
 
   function handleDeleteReport(report: (typeof activeReports)[0]) {
@@ -413,7 +450,7 @@ function SurfMapView({ spots, userReports, onDropReport, onConfirmReport, focusS
       const group = groups.get(key)!;
       const idx = group.findIndex(g => g.report.id === report.id);
       const displayCoord = getOffsetCoordinate(base, idx, group.length);
-      console.log("SURF REPORT DISPLAY COORD", report.id, report.coordinate, displayCoord);
+      if (__DEV__) console.log("SURF REPORT DISPLAY COORD", report.id, report.coordinate, displayCoord);
       return { report, coordinate: displayCoord };
     });
   }, [activeReports]);
@@ -437,6 +474,21 @@ function SurfMapView({ spots, userReports, onDropReport, onConfirmReport, focusS
     requestAnimationFrame(() => { if (isMounted.current) setSelectedSpot(safeSpot); });
     onFocusHandled?.();
   }, [focusSpotId]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // selectedSpot is a snapshot taken at selection time — if a beach is opened
+  // before that cycle's live data (weather/buoy/surf-zone) has finished
+  // loading, it would otherwise keep showing whatever was available at the
+  // moment of selection forever. Re-sync it from `spots` (the same prop
+  // already re-rendering with live data as it arrives) whenever that data
+  // updates, so the open hub catches up without a new request or re-tap.
+  useEffect(() => {
+    setSelectedSpot(prev => {
+      if (!prev) return prev;
+      const updated = spots.find(s => s.id === prev.id);
+      if (!updated) return prev;
+      return normalizeSurfSpotForMap(updated) ?? prev;
+    });
+  }, [spots]);
 
   const selectedSpotReports = useMemo(
     () => (selectedSpot ? activeReports.filter(r => r.spotId === selectedSpot.id) : []),
@@ -482,6 +534,13 @@ function SurfMapView({ spots, userReports, onDropReport, onConfirmReport, focusS
       animated: true,
     });
     requestAnimationFrame(() => { if (isMounted.current) setSelectedSpot(safeSpot); });
+  }
+
+  // Closes the selected-beach hub: clears the existing selection state (same setter
+  // used everywhere else) and springs the sheet back to its collapsed position.
+  function closeSelectedBeach() {
+    setSelectedSpot(null);
+    sheetTranslateY.value = withSpring(sheetMaxTranslateY.value, { damping: 22, stiffness: 210, mass: 0.9 });
   }
 
   async function handleLocateMe() {
@@ -620,9 +679,6 @@ function SurfMapView({ spots, userReports, onDropReport, onConfirmReport, focusS
                   <View style={[styles.clusterBadge, { opacity: (isClustered && reportCount > 0) ? 1 : 0 }]}>
                     <Text style={styles.clusterBadgeText}>{String(reportCount)}</Text>
                   </View>
-                  <View style={[styles.hypeBadge, { opacity: (hypeCounts[spot.id] ?? 0) > 0 ? 1 : 0 }]}>
-                    <Text style={styles.hypeBadgeText}>{String(hypeCounts[spot.id] ?? 0)}</Text>
-                  </View>
                 </View>
               </Marker>
             );
@@ -635,12 +691,12 @@ function SurfMapView({ spots, userReports, onDropReport, onConfirmReport, focusS
           {mapReady && !isClustered && SHOW_SURF_REPORT_MARKERS_ON_MAP && (() => {
             const rawCount = offsetReports.length;
             const validReports = offsetReports.filter(({ report, coordinate }) => {
-              if (!report.id) { console.warn('SKIPPING INVALID SURF REPORT MARKER', report); return false; }
-              if (!isValidCoord(coordinate?.latitude, coordinate?.longitude)) { console.warn('SKIPPING INVALID SURF REPORT MARKER', report); return false; }
-              if (!report.emoji || typeof report.emoji !== 'string') { console.warn('SKIPPING INVALID SURF REPORT MARKER no emoji', report); return false; }
+              if (!report.id) { if (__DEV__) console.warn('SKIPPING INVALID SURF REPORT MARKER', report.id); return false; }
+              if (!isValidCoord(coordinate?.latitude, coordinate?.longitude)) { if (__DEV__) console.warn('SKIPPING INVALID SURF REPORT MARKER', report.id); return false; }
+              if (!report.emoji || typeof report.emoji !== 'string') { if (__DEV__) console.warn('SKIPPING INVALID SURF REPORT MARKER no emoji', report.id); return false; }
               return true;
             });
-            console.log('SURF REPORTS RAW COUNT', rawCount, 'SURF REPORTS VALID COUNT', validReports.length);
+            if (__DEV__) console.log('SURF REPORTS RAW COUNT', rawCount, 'SURF REPORTS VALID COUNT', validReports.length);
             return validReports.map(({ report, coordinate }) => {
               const safeEmoji = typeof report.emoji === 'string' && report.emoji.trim().length > 0
                 ? report.emoji
@@ -712,13 +768,17 @@ function SurfMapView({ spots, userReports, onDropReport, onConfirmReport, focusS
           )}
         </MapView>
 
-        {/* Search + Locate-me — anchored above the hub's collapsed height so they stay
-            visible/tappable at rest; dragging the hub up covers them, same as most map apps. */}
+        {/* Locate-me — anchored above the hub's collapsed height so it stays
+            visible/tappable at rest; dragging the hub up covers it, same as most map apps.
+            Search button removed: it had no onPress and did nothing (see release-hardening pass). */}
         <View style={[styles.floatingBtns, { bottom: collapsedHeight + 16 }]}>
-          <TouchableOpacity style={styles.floatBtn} activeOpacity={0.8}>
-            <Text style={styles.floatBtnIcon}>🔍</Text>
-          </TouchableOpacity>
-          <TouchableOpacity style={styles.floatBtn} onPress={handleLocateMe} activeOpacity={0.8}>
+          <TouchableOpacity
+            style={styles.floatBtn}
+            onPress={handleLocateMe}
+            activeOpacity={0.8}
+            accessibilityRole="button"
+            accessibilityLabel="Center map on my location"
+          >
             <Text style={styles.floatBtnIcon}>📍</Text>
           </TouchableOpacity>
         </View>
@@ -727,26 +787,41 @@ function SurfMapView({ spots, userReports, onDropReport, onConfirmReport, focusS
       {/* ── DRAGGABLE BEACH HUB — snaps between collapsed/expanded; drag is isolated to the
           handle strip below, so it never competes with the hub's own scrolling/taps. ── */}
       <ReanimatedLib.View style={[styles.sheet, { height: expandedHeight }, sheetAnimatedStyle]}>
-        <GestureDetector gesture={sheetPanGesture}>
-          <View style={styles.sheetHandleZone} hitSlop={{ top: 10, bottom: 10, left: 24, right: 24 }}>
-            <View style={styles.sheetHandleBar} />
-          </View>
-        </GestureDetector>
+        <View style={styles.sheetHeader}>
+          <GestureDetector gesture={sheetPanGesture}>
+            <View style={styles.sheetHandleZone} hitSlop={{ top: 10, bottom: 10, left: 24, right: 24 }}>
+              <View style={styles.sheetHandleBar} />
+            </View>
+          </GestureDetector>
+
+          {selectedSpot && (
+            <TouchableOpacity
+              style={styles.sheetCloseBtn}
+              onPress={closeSelectedBeach}
+              hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+              activeOpacity={0.75}
+              accessibilityLabel="Close selected beach"
+            >
+              <Text style={styles.sheetCloseBtnText}>✕</Text>
+            </TouchableOpacity>
+          )}
+        </View>
 
         <ScrollView
           style={styles.drawer}
-          contentContainerStyle={[styles.drawerContent, { paddingBottom: insets.bottom + 8 }]}
+          contentContainerStyle={[styles.drawerContent, { paddingBottom: insets.bottom + 32 }]}
           refreshControl={
             <RefreshControl
               refreshing={refreshing ?? false}
               onRefresh={onRefresh}
               tintColor={colors.accent}
               colors={[colors.accent]}
+              accessibilityLabel="Refresh beach conditions"
             />
           }
           alwaysBounceVertical
           showsVerticalScrollIndicator={false}
-          scrollEnabled={drawerTab === 'spots' && !!selectedSpot}
+          scrollEnabled={drawerTab === 'spots'}
         >
         <ScrollView
           horizontal
@@ -781,23 +856,40 @@ function SurfMapView({ spots, userReports, onDropReport, onConfirmReport, focusS
             <View style={styles.selectedBeachPanel}>
               <View style={styles.selectedBeachHeaderRow}>
                 <Text style={styles.selectedBeachName} numberOfLines={1}>{selectedSpot.name}</Text>
-                <Text style={styles.selectedBeachUpdated}>Updated {selectedSpot.lastUpdated}</Text>
+                <Text style={styles.selectedBeachUpdated}>
+                  {selectedSpot.lastUpdated === 'Unavailable' ? 'Live data unavailable' : `Updated ${selectedSpot.lastUpdated}`}
+                </Text>
               </View>
 
               <View style={styles.selectedBeachStatsRow}>
                 <View style={styles.selectedBeachStat}>
                   <Text style={styles.selectedBeachStatLabel}>Wave Height</Text>
                   <Text style={styles.selectedBeachStatValue}>{selectedSpot.waveHeight}</Text>
+                  {!!selectedSpot.liveMeta?.waveHeightCaption && (
+                    <Text style={styles.selectedBeachStatCaption} numberOfLines={1}>
+                      {selectedSpot.liveMeta.waveHeightCaption}
+                    </Text>
+                  )}
                 </View>
                 <View style={styles.selectedBeachStat}>
                   <Text style={styles.selectedBeachStatLabel}>Wind</Text>
                   <Text style={styles.selectedBeachStatValue}>
                     {selectedSpot.windSpeed} {selectedSpot.windDirection}
                   </Text>
+                  {!!selectedSpot.liveMeta?.windCaption && (
+                    <Text style={styles.selectedBeachStatCaption} numberOfLines={1}>
+                      {selectedSpot.liveMeta.windCaption}
+                    </Text>
+                  )}
                 </View>
                 <View style={styles.selectedBeachStat}>
                   <Text style={styles.selectedBeachStatLabel}>Water Temp</Text>
                   <Text style={styles.selectedBeachStatValue}>{selectedSpot.waterTemp}</Text>
+                  {!!selectedSpot.liveMeta?.waterTempCaption && (
+                    <Text style={styles.selectedBeachStatCaption} numberOfLines={1}>
+                      {selectedSpot.liveMeta.waterTempCaption}
+                    </Text>
+                  )}
                 </View>
                 <View style={styles.selectedBeachStat}>
                   <Text style={styles.selectedBeachStatLabel}>Rip Risk</Text>
@@ -809,13 +901,22 @@ function SurfMapView({ spots, userReports, onDropReport, onConfirmReport, focusS
                   >
                     {selectedSpot.ripCurrentRisk.toUpperCase()}
                   </Text>
+                  {!!selectedSpot.liveMeta?.ripRiskCaption && (
+                    <Text style={styles.selectedBeachStatCaption} numberOfLines={1}>
+                      {selectedSpot.liveMeta.ripRiskCaption}
+                    </Text>
+                  )}
                 </View>
               </View>
+
+              <TideScheduleCard spotId={selectedSpot.id} />
 
               <TouchableOpacity
                 style={styles.selectedBeachReportBtn}
                 onPress={() => onDropReport(selectedSpot.id)}
                 activeOpacity={0.85}
+                accessibilityRole="button"
+                accessibilityLabel={`Drop a report for ${selectedSpot.name}`}
               >
                 <Text style={styles.selectedBeachReportBtnText}>Drop Report</Text>
               </TouchableOpacity>
@@ -832,11 +933,20 @@ function SurfMapView({ spots, userReports, onDropReport, onConfirmReport, focusS
                     const expiryText = formatTimeUntilExpiry(r);
                     const srcLabel = r.source ? SOURCE_LABEL[r.source] : null;
                     const srcColor = r.source ? SOURCE_COLOR[r.source] : colors.textMuted;
+                    const isOwn = r.sessionId === sessionId || (!!user?.id && r.userId === user.id);
                     return (
                       <View key={r.id} style={styles.communityReportRow}>
                         <Text style={styles.communityReportEmoji}>{r.emoji}</Text>
                         <View style={styles.communityReportBody}>
-                          <Text style={styles.communityReportLabel}>{r.label}</Text>
+                          <View style={styles.communityReportTitleRow}>
+                            <Text style={styles.communityReportLabel}>{r.label}</Text>
+                            <ReportBlockMenu
+                              contentType="safety_report"
+                              contentId={r.id}
+                              authorUserId={r.userId ?? null}
+                              isOwnContent={isOwn}
+                            />
+                          </View>
                           {r.note ? (
                             <Text style={styles.communityReportNote} numberOfLines={2}>{r.note}</Text>
                           ) : null}
@@ -870,19 +980,22 @@ function SurfMapView({ spots, userReports, onDropReport, onConfirmReport, focusS
           >
             {spots.map((spot, idx) => {
               const isSelected = spot.id === selectedSpot?.id;
-              const displayHype = hypeCounts[spot.id] ?? spot.hypeCount;
-              const alreadyHyped = hypedSpots.has(spot.id);
               return (
                 <TouchableOpacity
                   key={spot.id}
                   style={[styles.spotCard, isSelected && styles.spotCardSelected]}
                   onPress={() => selectSpot(spot, idx)}
                   activeOpacity={0.85}
+                  accessibilityRole="button"
+                  accessibilityLabel={spot.name}
+                  accessibilityState={{ selected: isSelected }}
                 >
                   <Text style={styles.cardName} numberOfLines={1}>{spot.name}</Text>
                   <View style={styles.waveHeightBlock}>
                     <Text style={styles.waveHeightLabel}>🌊 Wave Height</Text>
-                    <Text style={styles.waveHeightValue} numberOfLines={1}>{spot.waveHeight}</Text>
+                    <Text style={styles.waveHeightValue} numberOfLines={1}>
+                      {formatWaveHeightDisplay(spot.waveHeight)}
+                    </Text>
                   </View>
                   <View style={styles.cardStatRow}>
                     <Text style={styles.cardStat} numberOfLines={1}>💨 {spot.windSpeed}</Text>
@@ -890,18 +1003,10 @@ function SurfMapView({ spots, userReports, onDropReport, onConfirmReport, focusS
                   </View>
                   <View style={styles.cardActionRow}>
                     <TouchableOpacity
-                      style={[styles.hypeBtn, alreadyHyped && styles.hypeBtnActive]}
-                      onPress={() => handleHype(spot.id)}
-                      activeOpacity={0.75}
-                    >
-                      <Text style={styles.hypeBtnEmoji}>🤙</Text>
-                      <Text style={[styles.hypeBtnCount, alreadyHyped && styles.hypeBtnCountActive]}>
-                        {String(displayHype ?? 0)}
-                      </Text>
-                    </TouchableOpacity>
-                    <TouchableOpacity
                       style={styles.cardReportBtn}
                       onPress={() => onDropReport(spot.id)}
+                      accessibilityRole="button"
+                      accessibilityLabel={`Drop a report for ${spot.name}`}
                     >
                       <Text style={styles.cardReportBtnText}>Report</Text>
                     </TouchableOpacity>
@@ -955,18 +1060,29 @@ function SurfMapView({ spots, userReports, onDropReport, onConfirmReport, focusS
                         style={styles.confirmBtn}
                         onPress={() => onConfirmReport(r.id)}
                         activeOpacity={0.75}
+                        accessibilityRole="button"
+                        accessibilityLabel={`Confirm report: ${r.label}`}
                       >
                         <Text style={styles.confirmBtnText}>Confirm</Text>
                       </TouchableOpacity>
                     ) : null}
-                    {canDelete && (
+                    {canDelete ? (
                       <TouchableOpacity
                         style={styles.hazardDeleteBtn}
                         onPress={() => handleDeleteReport(r)}
                         activeOpacity={0.7}
+                        accessibilityRole="button"
+                        accessibilityLabel={`Remove report: ${r.label}`}
                       >
                         <Text style={styles.hazardDeleteBtnText}>✕</Text>
                       </TouchableOpacity>
+                    ) : (
+                      <ReportBlockMenu
+                        contentType="safety_report"
+                        contentId={r.id}
+                        authorUserId={r.userId ?? null}
+                        isOwnContent={false}
+                      />
                     )}
                   </View>
                 );
@@ -986,7 +1102,9 @@ function SurfMapView({ spots, userReports, onDropReport, onConfirmReport, focusS
               <View key={spot.id} style={styles.swellCard}>
                 <Text style={styles.swellCardName} numberOfLines={1}>{spot.name}</Text>
                 <Text style={styles.swellCardArrow}>
-                  {COMPASS_ARROW[spot.swellDirection] ?? '↑'}
+                  {/* No default arrow when direction is unavailable — showing one
+                      would imply a real reading (e.g. north-ish) that doesn't exist. */}
+                  {COMPASS_ARROW[spot.swellDirection] ?? '—'}
                 </Text>
                 <Text style={styles.swellCardDir}>{spot.swellDirection}</Text>
                 <Text style={styles.swellCardHeight}>{spot.waveHeight}</Text>
@@ -1232,6 +1350,13 @@ const styles = StyleSheet.create({
     borderTopWidth: 1,
     borderTopColor: colors.border,
   },
+  // Fixed height so the absolutely-positioned close button is fully contained here —
+  // the ScrollView below has an opaque background and starts right after this box,
+  // so anything poking past its bottom edge gets painted over (was the clipping bug).
+  sheetHeader: {
+    height: 48,
+    justifyContent: 'center',
+  },
   sheetHandleZone: {
     paddingVertical: 8,
     alignItems: 'center',
@@ -1242,6 +1367,26 @@ const styles = StyleSheet.create({
     height: 4,
     borderRadius: 2,
     backgroundColor: colors.border,
+  },
+  // Explicit close action for the selected-beach hub — sits top-right of the header,
+  // clear of the centered drag handle, ~44x44 effective touch target via hitSlop.
+  sheetCloseBtn: {
+    position: 'absolute',
+    top: 8,
+    right: 14,
+    width: 36,
+    height: 36,
+    borderRadius: 18,
+    backgroundColor: colors.backgroundElevated,
+    borderWidth: 1,
+    borderColor: colors.border,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  sheetCloseBtnText: {
+    color: colors.text,
+    fontSize: 14,
+    fontFamily: 'DMSans_700Bold',
   },
   drawer: {
     flex: 1,
@@ -1284,12 +1429,14 @@ const styles = StyleSheet.create({
   },
   // Fixed (not flex:1) height for the spots-tab card carousel — it now sits above the
   // selected beach panel, and two flex:1 siblings inside a ScrollView won't share space.
+  // Tightened to the compact card's actual content height, still with buffer so the
+  // full card (through the Report button) clears the tab bar.
   cardListFixed: {
-    height: 190,
+    height: 172,
   },
   cardListContent: {
     paddingHorizontal: 14,
-    paddingBottom: 10,
+    paddingBottom: 24,
     gap: CARD_GAP,
     alignItems: 'flex-start',
   },
@@ -1299,7 +1446,8 @@ const styles = StyleSheet.create({
     width: CARD_WIDTH,
     backgroundColor: '#0b1a2e',
     borderRadius: 14,
-    padding: 13,
+    paddingHorizontal: 10,
+    paddingVertical: 11,
     borderWidth: 1.5,
     borderColor: colors.border,
   },
@@ -1316,27 +1464,28 @@ const styles = StyleSheet.create({
     color: colors.text,
     fontSize: 13,
     fontFamily: 'DMSans_700Bold',
-    marginBottom: 6,
+    marginBottom: 4,
   },
   waveHeightBlock: {
-    marginBottom: 8,
+    marginBottom: 4,
   },
   waveHeightLabel: {
     color: colors.textMuted,
     fontSize: 10,
     fontFamily: 'DMSans_500Medium',
-    marginBottom: 2,
+    marginBottom: 1,
   },
   waveHeightValue: {
     color: '#fff',
-    fontSize: 15,
+    fontSize: 21,
     fontFamily: 'Syne_700Bold',
-    lineHeight: 18,
+    lineHeight: 25,
+    width: '100%',
   },
   cardStatRow: {
     flexDirection: 'row',
     gap: 8,
-    marginBottom: 8,
+    marginBottom: 5,
   },
   cardStat: {
     color: colors.textSecondary,
@@ -1573,6 +1722,15 @@ const styles = StyleSheet.create({
     fontSize: 14,
     fontFamily: 'DMSans_700Bold',
   },
+  // Compact per-metric source/freshness note — e.g. "NWS surf zone · 12m ago"
+  // or "Buoy 44025 (offshore) · 40m ago". Absent (no extra line) when the
+  // metric is unavailable this cycle.
+  selectedBeachStatCaption: {
+    color: colors.textMuted,
+    fontSize: 8,
+    fontFamily: 'DMSans_400Regular',
+    marginTop: 1,
+  },
   selectedBeachReportBtn: {
     backgroundColor: colors.accent,
     borderRadius: 10,
@@ -1624,6 +1782,11 @@ const styles = StyleSheet.create({
   },
   communityReportBody: {
     flex: 1,
+  },
+  communityReportTitleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
   },
   communityReportLabel: {
     color: colors.text,

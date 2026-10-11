@@ -2,7 +2,7 @@
   "expo": {
     "name": "Groundswell",
     "slug": "groundswell",
-    "version": "1.0.0",
+    "version": "2.0",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "dark",
@@ -15,7 +15,8 @@
       "supportsTablet": true,
       "bundleIdentifier": "com.groundswell.app",
       "infoPlist": {
-        "ITSAppUsesNonExemptEncryption": false
+        "ITSAppUsesNonExemptEncryption": false,
+        "NSLocationWhenInUseUsageDescription": "Groundswell uses your location to show nearby beaches and hiking trails, center the map around you, and display your distance from nearby locations."
       }
     },
     "android": {
@@ -29,7 +30,13 @@
       "favicon": "./assets/favicon.png"
     },
     "plugins": [
-      "expo-font"
+      "expo-font",
+      [
+        "expo-location",
+        {
+          "locationWhenInUsePermission": "Groundswell uses your location to show nearby beaches and hiking trails, center the map around you, and display your distance from nearby locations."
+        }
+      ]
     ],
     "extra": {
       "eas": {

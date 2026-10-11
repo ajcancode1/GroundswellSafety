@@ -9,18 +9,12 @@ import {
   ActivityIndicator,
 } from 'react-native';
 import { colors } from '../theme/colors';
-import { SURF_SPOTS } from '../data/surfSpots';
-import { HIKE_TRAILS } from '../data/hikeTrails';
-import { getHypeCount } from '../lib/supabaseService';
 import { supabase } from '../lib/supabase';
-
-interface TrendingSpot {
-  name: string;
-  hype: number;
-  type: '🏄' | '🥾';
-}
+import { useAuth } from '../context/AuthContext';
+import { getSafePublicName } from '../lib/publicIdentity';
 
 interface Reporter {
+  id: string;
   name: string;
   reports: number;
   avatar: string;
@@ -29,27 +23,13 @@ interface Reporter {
 
 const BADGE = ['🥇', '🥈', '🥉'];
 
-const ALL_SPOTS: { id: string; name: string; type: '🏄' | '🥾'; spotType: 'surf' | 'hike' }[] = [
-  ...SURF_SPOTS.map(s => ({ id: s.id, name: s.name, type: '🏄' as const, spotType: 'surf' as const })),
-  ...HIKE_TRAILS.map(t => ({ id: t.id, name: t.name, type: '🥾' as const, spotType: 'hike' as const })),
-];
-
 export default function CommunityScreen() {
-  const [trendingSpots, setTrendingSpots] = useState<TrendingSpot[]>([]);
+  const { blockedUserIds } = useAuth();
   const [reporters, setReporters] = useState<Reporter[]>([]);
   const [loading, setLoading] = useState(true);
 
   const loadData = useCallback(async () => {
     setLoading(true);
-    try {
-      const counts = await Promise.all(
-        ALL_SPOTS.map(async s => ({ ...s, hype: await getHypeCount(s.id, s.spotType, true) })),
-      );
-      const sorted = counts.filter(s => s.hype > 0).sort((a, b) => b.hype - a.hype).slice(0, 6);
-      setTrendingSpots(sorted.map(s => ({ name: s.name, hype: s.hype, type: s.type })));
-    } catch {
-      setTrendingSpots([]);
-    }
 
     try {
       const { data: reportRows } = await supabase
@@ -60,25 +40,29 @@ export default function CommunityScreen() {
       if (reportRows && reportRows.length > 0) {
         const countMap = new Map<string, number>();
         for (const r of reportRows as { user_id: string }[]) {
+          if (blockedUserIds.has(r.user_id)) continue;
           countMap.set(r.user_id, (countMap.get(r.user_id) ?? 0) + 1);
         }
         const sorted = [...countMap.entries()].sort((a, b) => b[1] - a[1]).slice(0, 3);
         const userIds = sorted.map(([id]) => id);
 
+        // Only fetch the explicitly-selected username — never the email, which
+        // isn't needed here and must not be used as a public display name.
         const { data: profileRows } = await supabase
           .from('profiles')
-          .select('id, email, username')
+          .select('id, username')
           .in('id', userIds);
 
-        const profileMap = new Map<string, { email?: string; username?: string }>();
-        for (const p of (profileRows as { id: string; email?: string; username?: string }[] ?? [])) {
+        const profileMap = new Map<string, { username?: string }>();
+        for (const p of (profileRows as { id: string; username?: string }[] ?? [])) {
           profileMap.set(p.id, p);
         }
 
         const realReporters: Reporter[] = sorted.map(([uid, count], idx) => {
           const prof = profileMap.get(uid);
-          const displayName = prof?.username ?? prof?.email?.split('@')[0] ?? 'Anonymous';
+          const displayName = getSafePublicName(prof?.username);
           return {
+            id: uid,
             name: displayName,
             reports: count,
             avatar: ['🏄', '🌊', '🥾'][idx] ?? '🏅',
@@ -95,7 +79,7 @@ export default function CommunityScreen() {
     }
 
     setLoading(false);
-  }, []);
+  }, [blockedUserIds]);
 
   useEffect(() => { loadData(); }, [loadData]);
 
@@ -104,7 +88,7 @@ export default function CommunityScreen() {
       <StatusBar barStyle="light-content" />
       <View style={styles.header}>
         <Text style={styles.headerTitle}>Community</Text>
-        <Text style={styles.headerSub}>Long Island locals reporting live</Text>
+        <Text style={styles.headerSub}>Long Island locals sharing conditions</Text>
       </View>
 
       <ScrollView
@@ -113,32 +97,10 @@ export default function CommunityScreen() {
         showsVerticalScrollIndicator={false}
       >
         <View style={styles.sectionHeader}>
-          <Text style={styles.sectionTitle}>🔥 Trending Spots Today</Text>
+          {/* Lifetime report counts per user, not a weekly window. */}
+          <Text style={styles.sectionTitle}>🏆 Top Reporters</Text>
           {loading && <ActivityIndicator size="small" color={colors.accent} style={{ transform: [{ scale: 0.8 }] }} />}
         </View>
-
-        {!loading && trendingSpots.length === 0 ? (
-          <View style={styles.emptyState}>
-            <Text style={styles.emptyStateEmoji}>🤙</Text>
-            <Text style={styles.emptyStateText}>No trending spots yet</Text>
-            <Text style={styles.emptyStateSub}>Be the first to hype a spot!</Text>
-          </View>
-        ) : (
-          trendingSpots.map((spot, i) => (
-            <View key={i} style={styles.trendingRow}>
-              <Text style={styles.trendingType}>{spot.type}</Text>
-              <Text style={styles.trendingName} numberOfLines={1}>{spot.name}</Text>
-              <View style={styles.trendingHype}>
-                <Text style={styles.trendingHypeNum}>{spot.hype}</Text>
-                <Text style={styles.trendingHypeLabel}> hypes</Text>
-              </View>
-            </View>
-          ))
-        )}
-
-        <View style={styles.divider} />
-
-        <Text style={styles.sectionTitle}>🏆 Top Reporters This Week</Text>
 
         {!loading && reporters.length === 0 ? (
           <View style={styles.emptyState}>
@@ -148,7 +110,7 @@ export default function CommunityScreen() {
           </View>
         ) : (
           reporters.map((entry, idx) => (
-            <View key={idx} style={styles.leaderRow}>
+            <View key={entry.id} style={styles.leaderRow}>
               <Text style={styles.leaderBadge}>{entry.badge}</Text>
               <Text style={styles.leaderAvatar}>{entry.avatar}</Text>
               <View style={styles.leaderInfo}>
@@ -166,7 +128,7 @@ export default function CommunityScreen() {
           <Text style={styles.ctaEmoji}>📍</Text>
           <Text style={styles.ctaTitle}>Drop Your First Report</Text>
           <Text style={styles.ctaBody}>
-            Share real-time conditions at your local break or trail. Every report helps the community know before they go.
+            Share current conditions at your local break or trail. Every report helps the community know before they go.
           </Text>
         </View>
 
@@ -212,40 +174,6 @@ const styles = StyleSheet.create({
     color: colors.text,
     fontSize: 16,
     fontFamily: 'Syne_600SemiBold',
-  },
-  trendingRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: colors.backgroundCard,
-    borderRadius: 10,
-    padding: 12,
-    marginBottom: 8,
-    borderWidth: 1,
-    borderColor: colors.border,
-  },
-  trendingType: {
-    fontSize: 16,
-    marginRight: 10,
-  },
-  trendingName: {
-    flex: 1,
-    color: colors.text,
-    fontSize: 14,
-    fontFamily: 'DMSans_500Medium',
-  },
-  trendingHype: {
-    flexDirection: 'row',
-    alignItems: 'baseline',
-  },
-  trendingHypeNum: {
-    color: colors.accentLight,
-    fontSize: 16,
-    fontFamily: 'Syne_700Bold',
-  },
-  trendingHypeLabel: {
-    color: colors.textMuted,
-    fontSize: 11,
-    fontFamily: 'DMSans_400Regular',
   },
   emptyState: {
     alignItems: 'center',

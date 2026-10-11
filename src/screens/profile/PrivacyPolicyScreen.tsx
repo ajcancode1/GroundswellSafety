@@ -32,7 +32,7 @@ export default function PrivacyPolicyScreen({ navigation }: Props) {
         contentContainerStyle={styles.content}
         showsVerticalScrollIndicator={false}
       >
-        <Text style={styles.updated}>Last updated: April 2025</Text>
+        <Text style={styles.updated}>Last updated: July 2026</Text>
 
         <Text style={styles.heading}>1. Information We Collect</Text>
         <Text style={styles.body}>
@@ -44,6 +44,10 @@ export default function PrivacyPolicyScreen({ navigation }: Props) {
           When you submit reports, we collect the content of the report along with an
           approximate timestamp. We do not collect personally identifiable information
           unless you choose to create an account.
+        </Text>
+        <Text style={[styles.body, { marginTop: 8 }]}>
+          Groundswell uses Supabase for authentication and to store application data
+          (accounts, reports, saved spots, hypes, and local chat messages).
         </Text>
 
         <Text style={styles.heading}>2. How We Use Your Information</Text>
@@ -60,11 +64,14 @@ export default function PrivacyPolicyScreen({ navigation }: Props) {
           The app remains functional without location access.
         </Text>
 
-        <Text style={styles.heading}>4. Data Retention</Text>
+        <Text style={styles.heading}>4. Data Retention &amp; Account Deletion</Text>
         <Text style={styles.body}>
-          User-submitted reports are retained to provide community condition data.
-          You may request deletion of your reports at any time by contacting us through
-          the Report a Bug feature.
+          User-submitted reports are retained to provide community condition data. If you
+          have an account, you can permanently delete it at any time from Profile → Delete
+          Account. Deleting your account removes your profile and associated
+          user-generated content — reports, saved spots, hypes, and local chat messages —
+          except where we are subject to a clearly documented legal retention requirement.
+          This action cannot be undone.
         </Text>
 
         <Text style={styles.heading}>5. Third-Party Services</Text>
@@ -82,8 +89,8 @@ export default function PrivacyPolicyScreen({ navigation }: Props) {
 
         <Text style={styles.heading}>7. Contact</Text>
         <Text style={styles.body}>
-          For privacy-related questions or requests, contact us through the app's
-          Report a Bug feature or via our social media channels.
+          For privacy-related questions, support, or account requests, contact us at{' '}
+          groundswellapp@gmail.com.
         </Text>
 
         <View style={{ height: 40 }} />

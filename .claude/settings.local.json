@@ -51,7 +51,10 @@
       "Bash(eas submission:list --platform ios --limit 3 --non-interactive)",
       "Bash(eas update:list *)",
       "Bash(curl -sL --max-time 15 -A \"\\(Groundswell App, app@groundswell.surf\\)\" 'https://tgftp.nws.noaa.gov/data/raw/fz/fzus51.kokx.srf.okx.txt')",
-      "Read(//tmp/**)"
+      "Read(//tmp/**)",
+      "WebFetch(domain:api.weather.gov)",
+      "WebFetch(domain:api.tidesandcurrents.noaa.gov)",
+      "WebSearch"
     ]
   }
 }

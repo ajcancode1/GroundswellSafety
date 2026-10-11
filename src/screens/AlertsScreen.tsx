@@ -56,8 +56,14 @@ function isTickSeason(): boolean {
   return month >= 4 && month <= 9;     // May(4) through October(9)
 }
 
+// 'live'/'live-empty' mean a request completed successfully this session — only
+// 'live-empty' may say "Conditions look clear," since it's the one state that
+// reflects a confirmed, just-fetched zero-alert result rather than a guess.
+type AlertStatus = 'checking' | 'live' | 'live-empty' | 'cached' | 'unavailable';
+
 export default function AlertsScreen() {
   const [alerts, setAlerts] = useState<LiveAlert[]>([]);
+  const [status, setStatus] = useState<AlertStatus>('checking');
   const [loading, setLoading] = useState(true);
   const [lastFetchTs, setLastFetchTs] = useState<number | null>(null);
   const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -71,21 +77,26 @@ export default function AlertsScreen() {
     const { signal } = abortController.current;
     setLoading(true);
     const { data: cached, ts } = await getCachedAlerts();
+    let haveCache = false;
     if (cached.length > 0 && !signal.aborted) {
+      haveCache = true;
       setAlerts(cached);
       setLastFetchTs(ts);
-      console.log("ALERTS CACHE USED", cached.length);
+      setStatus('cached');
+      if (__DEV__) console.log("ALERTS CACHE USED", cached.length);
     }
     try {
       const fresh = await fetchAndCacheAlerts(signal);
       if (!signal.aborted) {
         setAlerts(fresh);
         setLastFetchTs(Date.now());
-        console.log("ALERTS LAST SUCCESSFUL LIVE FETCH", new Date().toISOString());
+        setStatus(fresh.length > 0 ? 'live' : 'live-empty');
+        if (__DEV__) console.log("ALERTS LAST SUCCESSFUL LIVE FETCH", new Date().toISOString());
       }
     } catch (err) {
       if (!signal.aborted) {
-        console.warn("ALERTS LIVE FETCH FAILED - KEEPING CACHE", err);
+        if (__DEV__) console.warn("ALERTS LIVE FETCH FAILED - KEEPING CACHE", err);
+        setStatus(haveCache ? 'cached' : 'unavailable');
       }
     } finally {
       if (!signal.aborted) setLoading(false);
@@ -105,12 +116,13 @@ export default function AlertsScreen() {
     }, [loadAlerts]),
   );
 
-  const displayAlerts = useMemo(
-    () => (isTickSeason() ? [TICK_ADVISORY, ...alerts] : alerts),
-    [alerts],
-  );
+  const showTickAdvisory = useMemo(isTickSeason, []);
 
-  const updatedLabel = lastFetchTs ? `Updated ${formatElapsed(lastFetchTs)}` : 'Checking…';
+  const updatedLabel =
+    status === 'checking' ? 'Checking…' :
+    status === 'cached' ? `Cached · ${lastFetchTs ? formatElapsed(lastFetchTs) : 'unknown age'}` :
+    status === 'unavailable' ? 'Unable to verify' :
+    lastFetchTs ? `Updated ${formatElapsed(lastFetchTs)}` : 'Checking…';
 
   return (
     <SafeAreaView style={styles.safe}>
@@ -118,7 +130,14 @@ export default function AlertsScreen() {
       <View style={styles.header}>
         <View style={styles.headerTop}>
           <Text style={styles.headerTitle}>Active Alerts</Text>
-          <TouchableOpacity onPress={loadAlerts} style={styles.refreshBtn} activeOpacity={0.7}>
+          <TouchableOpacity
+            onPress={loadAlerts}
+            style={styles.refreshBtn}
+            activeOpacity={0.7}
+            accessibilityRole="button"
+            accessibilityLabel="Refresh alerts"
+            accessibilityState={{ busy: loading }}
+          >
             {loading
               ? <ActivityIndicator size="small" color={colors.accent} style={{ transform: [{ scale: 0.8 }] }} />
               : <Text style={styles.refreshIcon}>↻</Text>
@@ -136,15 +155,63 @@ export default function AlertsScreen() {
         contentContainerStyle={styles.content}
         showsVerticalScrollIndicator={false}
       >
-        {displayAlerts.length === 0 && !loading && (
-          <View style={styles.emptyState}>
-            <Text style={styles.emptyEmoji}>✅</Text>
-            <Text style={styles.emptyTitle}>No Active Alerts</Text>
-            <Text style={styles.emptySub}>Conditions look clear.</Text>
+        {showTickAdvisory && (
+          <View style={styles.seasonalSection}>
+            <Text style={styles.seasonalSectionLabel}>Seasonal Advisory (not a live NOAA alert)</Text>
+            <View
+              style={[
+                styles.alertCard,
+                {
+                  borderLeftColor: SEVERITY_COLOR[TICK_ADVISORY.severity],
+                  backgroundColor: SEVERITY_BG[TICK_ADVISORY.severity] + '44',
+                },
+              ]}
+            >
+              <View style={styles.alertHeader}>
+                <Text style={styles.alertEmoji}>🦌</Text>
+                <View style={styles.alertTitleBlock}>
+                  <Text style={styles.alertTitle}>{TICK_ADVISORY.title}</Text>
+                  <Text style={styles.alertMeta}>{TICK_ADVISORY.source} · {TICK_ADVISORY.time}</Text>
+                </View>
+              </View>
+              <Text style={styles.alertBody} numberOfLines={4}>{TICK_ADVISORY.body}</Text>
+              {!!TICK_ADVISORY.note && <Text style={styles.alertNote}>{TICK_ADVISORY.note}</Text>}
+            </View>
           </View>
         )}
 
-        {displayAlerts.map((alert) => (
+        <Text style={styles.seasonalSectionLabel}>Live NOAA Alerts</Text>
+
+        {status === 'checking' && alerts.length === 0 && (
+          <View style={styles.emptyState}>
+            <ActivityIndicator size="small" color={colors.accent} />
+            <Text style={styles.emptyTitle}>Checking for alerts…</Text>
+          </View>
+        )}
+
+        {status === 'live-empty' && (
+          <View style={styles.emptyState}>
+            <Text style={styles.emptyEmoji}>✅</Text>
+            <Text style={styles.emptyTitle}>No Active Alerts</Text>
+            <Text style={styles.emptySub}>Conditions look clear — confirmed by NOAA just now.</Text>
+          </View>
+        )}
+
+        {status === 'unavailable' && alerts.length === 0 && (
+          <View style={styles.emptyState}>
+            <Text style={styles.emptyEmoji}>⚠️</Text>
+            <Text style={styles.emptyTitle}>Unable to Verify Alerts</Text>
+            <Text style={styles.emptySub}>Couldn't reach NOAA and no cached data is available. Check your connection and try again.</Text>
+          </View>
+        )}
+
+        {status === 'cached' && alerts.length > 0 && (
+          <Text style={styles.cachedBanner}>
+            Showing cached alerts from {lastFetchTs ? formatElapsed(lastFetchTs) : 'an earlier check'} — live check failed
+          </Text>
+        )}
+
+        {alerts.map((alert) => (
           <View
             key={alert.id}
             style={[
@@ -156,9 +223,7 @@ export default function AlertsScreen() {
             ]}
           >
             <View style={styles.alertHeader}>
-              <Text style={styles.alertEmoji}>
-                {alert.id === 'tick-seasonal' ? '🦌' : CATEGORY_EMOJI[alert.category]}
-              </Text>
+              <Text style={styles.alertEmoji}>{CATEGORY_EMOJI[alert.category]}</Text>
               <View style={styles.alertTitleBlock}>
                 <View style={styles.alertTitleRow}>
                   <Text style={styles.alertTitle}>{alert.title}</Text>
@@ -182,7 +247,7 @@ export default function AlertsScreen() {
         ))}
 
         <Text style={styles.footer}>
-          Live data from NOAA National Weather Service · Refreshes every 30 min
+          Latest available data from NOAA National Weather Service · Refreshes every 30 min
         </Text>
         <View style={{ height: 40 }} />
       </ScrollView>
@@ -235,6 +300,24 @@ const styles = StyleSheet.create({
   },
   content: {
     padding: 16,
+  },
+  seasonalSection: {
+    marginBottom: 6,
+  },
+  seasonalSectionLabel: {
+    color: colors.textMuted,
+    fontSize: 11,
+    fontFamily: 'DMSans_500Medium',
+    textTransform: 'uppercase',
+    letterSpacing: 0.5,
+    marginBottom: 8,
+  },
+  cachedBanner: {
+    color: colors.textMuted,
+    fontSize: 11,
+    fontFamily: 'DMSans_400Regular',
+    fontStyle: 'italic',
+    marginBottom: 10,
   },
   alertCard: {
     borderRadius: 12,

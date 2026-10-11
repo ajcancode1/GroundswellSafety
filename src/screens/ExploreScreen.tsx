@@ -46,7 +46,14 @@ import { ALERT_REFRESH_MS, WEATHER_REFRESH_MS, BUOY_REFRESH_MS } from '../lib/co
 
 type Tab = 'surf' | 'hike';
 
+// Open-Meteo weather data plus the real time it was fetched/cached — see
+// spotWeather/trailWeather below for why this is tracked per-item rather
+// than as one shared "weather updated" timestamp.
+type TimestampedWeather = SpotWeather & { fetchedAt: number | null };
+
 const delay = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+
+const UNAVAILABLE = '—';
 
 function severityToBannerType(s: LiveAlert['severity']): 'danger' | 'warning' | 'info' {
   if (s === 'extreme' || s === 'severe') return 'danger';
@@ -70,12 +77,19 @@ export default function ExploreScreen() {
   const [alertsTs, setAlertsTs] = useState<number | null>(null);
   const [alertsLoading, setAlertsLoading] = useState(false);
 
-  const [spotWeather, setSpotWeather] = useState<Record<string, SpotWeather>>({});
-  const [trailWeather, setTrailWeather] = useState<Record<string, SpotWeather>>({});
+  // Each entry carries its OWN fetch timestamp (fetchedAt) rather than sharing
+  // one blanket "weather updated" timestamp across every spot/trail. A single
+  // shared timestamp previously got bumped to Date.now() once the whole
+  // staggered batch finished, even for individual spots whose fetch failed
+  // and kept stale/absent data — falsely implying everything had just
+  // refreshed. Per-item timestamps make "how old is THIS spot's reading"
+  // accurate regardless of which other spots succeeded or failed this cycle.
+  const [spotWeather, setSpotWeather] = useState<Record<string, TimestampedWeather>>({});
+  const [trailWeather, setTrailWeather] = useState<Record<string, TimestampedWeather>>({});
   const [weatherLoading, setWeatherLoading] = useState(false);
-  const [weatherTs, setWeatherTs] = useState<number | null>(null);
 
   const [buoyData, setBuoyData] = useState<BuoyData | null>(null);
+  const [buoyTs, setBuoyTs] = useState<number | null>(null);
   const [buoyLoading, setBuoyLoading] = useState(true);
 
   const [surfZoneData, setSurfZoneData] = useState<Record<string, SurfZoneForecast>>({});
@@ -83,6 +97,9 @@ export default function ExploreScreen() {
   const [surfZoneLoading, setSurfZoneLoading] = useState(false);
 
   const [dbReports, setDbReports] = useState<UserReport[]>([]);
+  // Distinguishes "confirmed zero active reports" from "the last fetch failed" —
+  // dbReports alone can't tell those apart once it's empty.
+  const [reportsLoadFailed, setReportsLoadFailed] = useState(false);
   const [isRefreshing, setIsRefreshing] = useState(false);
 
   const alertTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -100,8 +117,10 @@ export default function ExploreScreen() {
       setAlertsTs(ts);
     }
     try {
+      // A confirmed-empty live result is still a real result — write it even
+      // when fresh.length === 0, otherwise a stale banner can never clear.
       const fresh = await fetchAndCacheAlerts(signal);
-      if (fresh.length > 0 && !signal?.aborted) {
+      if (!signal?.aborted) {
         setLiveAlerts(fresh);
         setAlertsTs(Date.now());
       }
@@ -121,37 +140,41 @@ export default function ExploreScreen() {
     const spotsToLoad = (tab === 'surf' || tab === 'all') ? SURF_SPOTS : [];
     const trailsToLoad = (tab === 'hike' || tab === 'all') ? HIKE_TRAILS : [];
 
-    // Serve cache immediately
-    const cachedSpot: Record<string, SpotWeather> = {};
-    const cachedTrail: Record<string, SpotWeather> = {};
-    let latestTs: number | null = null;
+    // Serve cache immediately — each entry keeps its own real cached age.
+    const cachedSpot: Record<string, TimestampedWeather> = {};
+    const cachedTrail: Record<string, TimestampedWeather> = {};
     for (const s of spotsToLoad) {
       const { data, ts } = await getCachedWeather(s.id);
-      if (data) { cachedSpot[s.id] = data; if (ts && (!latestTs || ts > latestTs)) latestTs = ts; }
+      if (data) cachedSpot[s.id] = { ...data, fetchedAt: ts };
     }
     for (const t of trailsToLoad) {
       const { data, ts } = await getCachedWeather(t.id);
-      if (data) { cachedTrail[t.id] = data; if (ts && (!latestTs || ts > latestTs)) latestTs = ts; }
+      if (data) cachedTrail[t.id] = { ...data, fetchedAt: ts };
     }
     if (Object.keys(cachedSpot).length > 0) setSpotWeather(prev => ({ ...prev, ...cachedSpot }));
     if (Object.keys(cachedTrail).length > 0) setTrailWeather(prev => ({ ...prev, ...cachedTrail }));
-    if (latestTs) setWeatherTs(latestTs);
 
     try {
-      // Stagger live fetches — 200ms between each to avoid thundering-herd crashes
+      // Stagger live fetches — 200ms between each to avoid thundering-herd crashes.
+      // Each spot/trail's timestamp is only bumped when ITS OWN fetch actually
+      // succeeds — a failure for one spot must never make a different spot's
+      // still-stale reading look freshly updated.
       for (const s of spotsToLoad) {
         if (signal?.aborted) return;
         const result = await fetchAndCacheWeather(s.id, s.coordinate.latitude, s.coordinate.longitude, false, signal);
-        if (result && !signal?.aborted) setSpotWeather(prev => ({ ...prev, [s.id]: result }));
+        if (result && !signal?.aborted) {
+          setSpotWeather(prev => ({ ...prev, [s.id]: { ...result, fetchedAt: Date.now() } }));
+        }
         if (!signal?.aborted) await delay(200);
       }
       for (const t of trailsToLoad) {
         if (signal?.aborted) return;
         const result = await fetchAndCacheWeather(t.id, t.coordinate.latitude, t.coordinate.longitude, true, signal);
-        if (result && !signal?.aborted) setTrailWeather(prev => ({ ...prev, [t.id]: result }));
+        if (result && !signal?.aborted) {
+          setTrailWeather(prev => ({ ...prev, [t.id]: { ...result, fetchedAt: Date.now() } }));
+        }
         if (!signal?.aborted) await delay(200);
       }
-      if (!signal?.aborted) setWeatherTs(Date.now());
     } catch {
       // keep cached
     } finally {
@@ -162,16 +185,20 @@ export default function ExploreScreen() {
   const loadBuoyData = useCallback(async (signal?: AbortSignal) => {
     if (signal?.aborted) return;
     setBuoyLoading(true);
-    const { data: cached } = await getCachedBuoyData();
+    const { data: cached, ts: cachedTs } = await getCachedBuoyData();
     if (cached && !signal?.aborted) {
       setBuoyData(cached);
+      setBuoyTs(cachedTs);
       setBuoyLoading(false);
     }
     try {
       const fresh = await fetchAndCacheBuoyData(signal);
-      if (fresh && !signal?.aborted) setBuoyData(fresh);
+      if (fresh && !signal?.aborted) {
+        setBuoyData(fresh);
+        setBuoyTs(Date.now());
+      }
     } catch {
-      // keep cached
+      // keep cached — real age (buoyTs) stays as-is, never reset to "now"
     } finally {
       if (!signal?.aborted) setBuoyLoading(false);
     }
@@ -212,7 +239,7 @@ export default function ExploreScreen() {
 
   const loadReports = useCallback(async (signal?: AbortSignal) => {
     if (signal?.aborted) return;
-    console.log("SURF REPORT REFRESH START");
+    if (__DEV__) console.log("SURF REPORT REFRESH START");
     try {
       const [surfResults, hikeResults] = await Promise.all([
         Promise.all(SURF_SPOTS.map(s => getActiveReports(s.id, 'surf'))),
@@ -224,15 +251,15 @@ export default function ExploreScreen() {
         batch
           .map(r => {
             const n = normalizeReportForMap(r);
-            if (n === null) {
-              console.warn("SURF REPORT FILTERED OUT", r, "failed normalization (bad id or invalid coordinates)");
+            if (n === null && __DEV__) {
+              console.warn("SURF REPORT FILTERED OUT", r.id, "failed normalization (bad id or invalid coordinates)");
             }
             return n;
           })
           .filter((r): r is UserReport => r !== null)
           .filter(r => {
             if (seen.has(r.id)) {
-              console.warn("SURF REPORT FILTERED OUT", r, "duplicate id");
+              if (__DEV__) console.warn("SURF REPORT FILTERED OUT", r.id, "duplicate id");
               return false;
             }
             seen.add(r.id);
@@ -242,34 +269,24 @@ export default function ExploreScreen() {
       const freshSurf = normalizeBatch(surfResults.flat());
       const freshHike = normalizeBatch(hikeResults.flat());
 
-      const surfBySpot: Record<string, number> = {};
-      freshSurf.forEach(r => { surfBySpot[r.spotId] = (surfBySpot[r.spotId] ?? 0) + 1; });
-      Object.entries(surfBySpot).forEach(([spotId, count]) => {
-        console.log("SURF REPORTS FOR SPOT", spotId, count);
-      });
-
-      console.log("SURF REPORT REFRESH COMPLETE", freshSurf.length + freshHike.length);
+      if (__DEV__) console.log("SURF REPORT REFRESH COMPLETE", freshSurf.length + freshHike.length);
 
       if (!signal?.aborted) {
         requestAnimationFrame(() => {
           if (signal?.aborted) return;
-          setDbReports(prev => {
-            const prevSurf = prev.filter(r => r.type === 'surf');
-            // If the surf fetch returned empty but we have previous valid surf reports,
-            // preserve them — the RPC may have had a transient failure while hike
-            // results came back fine, which would otherwise wipe surf from state.
-            if (freshSurf.length === 0 && prevSurf.length > 0) {
-              console.warn("SURF REPORT FETCH EMPTY - preserving previous reports");
-              const merged = [...prevSurf, ...freshHike];
-              return merged.length > 0 ? merged : prev;
-            }
-            const merged = [...freshSurf, ...freshHike];
-            return merged.length > 0 ? merged : prev;
-          });
+          setReportsLoadFailed(false);
+          // getActiveReports now throws on a genuine fetch failure (caught below),
+          // so reaching here means the request succeeded — an empty result is a
+          // confirmed "no active reports" and must replace stale state, not be
+          // papered over with whatever was previously displayed.
+          setDbReports([...freshSurf, ...freshHike]);
         });
       }
-    } catch {
-      // keep existing
+    } catch (e) {
+      // A genuine fetch failure (not "confirmed zero reports") — keep whatever
+      // was already displayed and flag it so the UI can tell the two apart.
+      if (__DEV__) console.warn("SURF REPORT REFRESH FAILED - keeping previous reports", e);
+      if (!signal?.aborted) setReportsLoadFailed(true);
     }
   }, []);
 
@@ -345,55 +362,150 @@ export default function ExploreScreen() {
     setIsRefreshing(false);
   }, [loadAlerts, loadWeather, loadReports, loadBuoyData, loadSurfZoneData]);
 
+  // Builds each live spot's fields from real sources only, per metric, with
+  // its own compact source/freshness caption. A metric with no legitimate
+  // live or cached source this cycle becomes UNAVAILABLE — it never falls
+  // back to the static seed value (which would silently present hard-coded
+  // demo data as a current reading).
   const liveSurfSpots: SurfSpot[] = useMemo(() => {
-    const updatedLabel = weatherTs ? formatElapsed(weatherTs) : null;
-    const buoyWaterTemp = buoyData ? buoyData.waterTemp : null;
+    const zoneAge = surfZoneTs ? formatElapsed(surfZoneTs) : 'cached';
+    const buoyAge = buoyTs ? formatElapsed(buoyTs) : 'cached';
+
     return SURF_SPOTS.map(spot => {
       const w = spotWeather[spot.id];
       const z = surfZoneData[spot.id];
-      const fallbackWaveHeight = buoyLoading && !buoyData ? 'Fetching...' : buoyData ? buoyData.waveHeight : spot.waveHeight;
+      const windAge = w?.fetchedAt ? formatElapsed(w.fetchedAt) : 'cached';
+
+      // Wave height: NWS surf-zone forecast, else buoy 44025 as an explicit
+      // offshore fallback, else unavailable.
+      let waveHeight = UNAVAILABLE;
+      let waveHeightCaption: string | undefined;
+      if (z?.waveHeight) {
+        waveHeight = z.waveHeight;
+        waveHeightCaption = `NWS surf zone · ${zoneAge}`;
+      } else if (buoyData) {
+        waveHeight = buoyData.waveHeight;
+        waveHeightCaption = `Buoy 44025 (offshore) · ${buoyAge}`;
+      }
+
+      // Water temperature: NWS surf-zone forecast, else buoy 44025 (offshore
+      // fallback), else unavailable.
+      let waterTemp = UNAVAILABLE;
+      let waterTempCaption: string | undefined;
+      if (z?.waterTemp) {
+        waterTemp = z.waterTemp;
+        waterTempCaption = `NWS surf zone · ${zoneAge}`;
+      } else if (buoyData) {
+        waterTemp = buoyData.waterTemp;
+        waterTempCaption = `Buoy 44025 (offshore) · ${buoyAge}`;
+      }
+
+      // Wind: Open-Meteo model estimate at the beach coordinate only. Both
+      // fields must be genuinely present — fetchAndCacheWeather only ever
+      // sets them together from real finite numbers, never fabricated.
+      let windSpeed = UNAVAILABLE;
+      let windDirection = UNAVAILABLE;
+      let windCaption: string | undefined;
+      if (w?.windSpeed != null && w?.windDirection != null) {
+        windSpeed = w.windSpeed;
+        windDirection = w.windDirection;
+        windCaption = `Open-Meteo model est. · ${windAge}`;
+      }
+
+      // Rip-current risk: NWS surf-zone forecast for this beach's mapped zone
+      // only — never the offshore buoy, never invented.
+      let ripCurrentRisk: SurfSpot['ripCurrentRisk'] = 'unavailable';
+      let ripRiskCaption: string | undefined;
+      if (z?.ripCurrentRisk) {
+        ripCurrentRisk = z.ripCurrentRisk;
+        ripRiskCaption = `NWS surf zone · ${zoneAge}`;
+      }
+
+      // Swell direction/period: buoy 44025 only, explicitly offshore.
+      let swellDirection = UNAVAILABLE;
+      let swellPeriod: string | undefined;
+      let swellCaption: string | undefined;
+      if (buoyData) {
+        swellDirection = buoyData.swellDirection;
+        swellPeriod = buoyData.period;
+        swellCaption = `Buoy 44025 (offshore) · ${buoyAge}`;
+      }
+
+      // Tide: NWS surf-zone forecast only; direction only when the parser
+      // could reliably compute it (see liveData.ts) — never guessed.
+      let tide = UNAVAILABLE;
+      let tideDirection: SurfSpot['tideDirection'] = 'unavailable';
+      if (z?.tide) {
+        tide = z.tide;
+        tideDirection = z.tideDirection ?? 'unavailable';
+      }
+
+      // Headline freshness = the most recent of the sources actually consulted
+      // for this spot this cycle (never the static seed's baked-in string).
+      const rawTimestamps = [
+        w?.fetchedAt ?? null,
+        z ? surfZoneTs : null,
+        buoyData ? buoyTs : null,
+      ].filter((t): t is number => t != null);
+      const latestTs = rawTimestamps.length > 0 ? Math.max(...rawTimestamps) : null;
+
       return {
         ...spot,
-        waveHeight: z?.waveHeight ?? fallbackWaveHeight,
-        waterTemp: z?.waterTemp ?? buoyWaterTemp ?? spot.waterTemp,
-        tide: z?.tide ?? spot.tide,
-        tideDirection: z?.tideDirection ?? spot.tideDirection,
-        ripCurrentRisk: z?.ripCurrentRisk ?? spot.ripCurrentRisk,
-        swellDirection: buoyData ? buoyData.swellDirection : spot.swellDirection,
-        swellPeriod: buoyData ? buoyData.period : undefined,
-        windSpeed: w ? w.windSpeed : spot.windSpeed,
-        windDirection: w ? w.windDirection : spot.windDirection,
-        lastUpdated: updatedLabel ?? spot.lastUpdated,
+        waveHeight, waterTemp, windSpeed, windDirection, ripCurrentRisk,
+        swellDirection, swellPeriod, tide, tideDirection,
+        lastUpdated: latestTs ? formatElapsed(latestTs) : 'Unavailable',
+        liveMeta: { waveHeightCaption, waterTempCaption, windCaption, ripRiskCaption, swellCaption },
       };
     });
-  }, [spotWeather, weatherTs, buoyData, buoyLoading, surfZoneData]);
+  }, [spotWeather, buoyData, buoyTs, surfZoneData, surfZoneTs]);
 
+  // Trails have exactly one live source (Open-Meteo). Condition is always a
+  // weather-code-based estimate, labeled as such, never an observation — and
+  // never the static seed's Dry/Muddy/Icy when there's no live basis for it.
   const liveHikeTrails: HikeTrail[] = useMemo(() => {
-    const updatedLabel = weatherTs ? formatElapsed(weatherTs) : null;
     return HIKE_TRAILS.map(trail => {
       const w = trailWeather[trail.id];
-      if (!w) return trail;
+      // fetchAndCacheWeather only ever sets `temperature` from a genuine
+      // finite reading — a missing field here means the API response was
+      // incomplete, not that the temperature was legitimately "0-ish."
+      if (!w || w.temperature == null) {
+        return { ...trail, temperature: UNAVAILABLE, condition: 'Unavailable', lastUpdated: 'Unavailable', liveMeta: {} };
+      }
+      const ageLabel = w.fetchedAt ? formatElapsed(w.fetchedAt) : 'cached';
+      const estimatedCondition = wmoToCondition(w.weatherCode, w.precipitation);
       return {
         ...trail,
         temperature: w.temperature,
-        condition: w.weatherCode != null ? wmoToCondition(w.weatherCode) : trail.condition,
-        lastUpdated: updatedLabel ?? trail.lastUpdated,
+        condition: estimatedCondition ?? 'Unavailable',
+        lastUpdated: ageLabel,
+        liveMeta: {
+          temperatureCaption: `Open-Meteo · ${ageLabel}`,
+          conditionCaption: estimatedCondition ? `Weather-based estimate · ${ageLabel}` : undefined,
+        },
       };
     });
-  }, [trailWeather, weatherTs]);
+  }, [trailWeather]);
 
-  // Use DB reports when available, fall back to static demo data
-  const activeSurfReports = useMemo(() => {
-    const db = dbReports.filter(r => r.type === 'surf');
-    const result = db.length > 0 ? db : SURF_REPORTS;
-    console.log("SURF REPORT DISPLAY COUNT", result.length);
-    return result;
-  }, [dbReports]);
+  // Demo/sample reports are dev-only scaffolding, never a production fallback.
+  // A genuinely empty Supabase result renders as an empty list — the only case
+  // where the demo array may appear is __DEV__ *and* the fetch actually
+  // succeeded (reportsLoadFailed === false); a failed fetch keeps whatever was
+  // already on screen (handled in loadReports) rather than swapping in fake data.
+  function withDemoFallback(db: UserReport[], demo: UserReport[]): UserReport[] {
+    if (db.length > 0) return db;
+    if (!__DEV__ || reportsLoadFailed || demo.length === 0) return [];
+    return demo.map(r => ({ ...r, label: `${r.label} (Demo)` }));
+  }
 
-  const activeHikeReports = useMemo(() => {
-    const db = dbReports.filter(r => r.type === 'hike');
-    return db.length > 0 ? db : HIKE_REPORTS;
-  }, [dbReports]);
+  const activeSurfReports = useMemo(
+    () => withDemoFallback(dbReports.filter(r => r.type === 'surf'), SURF_REPORTS),
+    [dbReports, reportsLoadFailed],
+  );
+
+  const activeHikeReports = useMemo(
+    () => withDemoFallback(dbReports.filter(r => r.type === 'hike'), HIKE_REPORTS),
+    [dbReports, reportsLoadFailed],
+  );
 
   const allActiveReports = useMemo(
     () => [...activeSurfReports, ...activeHikeReports],
@@ -423,20 +535,18 @@ export default function ExploreScreen() {
         HIKE_TRAILS.find(t => t.id === reportSpotId)?.name)
     : undefined;
 
-  async function handleSubmitReport(data: DropReportData) {
-    if (!reportSpotId) return;
+  async function handleSubmitReport(data: DropReportData): Promise<{ success: boolean; error?: string }> {
+    if (!reportSpotId) return { success: false };
     const surfSpot = SURF_SPOTS.find(s => s.id === reportSpotId);
     const hikeTrail = HIKE_TRAILS.find(t => t.id === reportSpotId);
     const spot = surfSpot ?? hikeTrail;
-    console.log('[ExploreScreen] REPORT SUBMIT PAYLOAD', {
-      spotId: reportSpotId,
-      spotType: surfSpot ? 'surf' : 'hike',
-      hazardKey: data.hazardKey,
-      latitude: spot?.coordinate.latitude,
-      longitude: spot?.coordinate.longitude,
-    });
     const spotType = surfSpot ? 'surf' : 'hike';
-    const success = await submitReport({
+    if (__DEV__) {
+      console.log('[ExploreScreen] REPORT SUBMIT PAYLOAD', {
+        spotId: reportSpotId, spotType, hazardKey: data.hazardKey,
+      });
+    }
+    const result = await submitReport({
       spotId: reportSpotId,
       spotType,
       hazardKey: data.hazardKey,
@@ -446,21 +556,13 @@ export default function ExploreScreen() {
       userId: user?.id ?? null,
       sessionId,
     });
-    console.log('[ExploreScreen] REPORT SUBMIT RESULT', success);
-    if (success) {
-      console.log("SURF REPORT SUBMITTED", {
-        spotId: reportSpotId,
-        spotType,
-        hazardKey: data.hazardKey,
-        emoji: data.emoji,
-        label: data.label,
-        latitude: spot?.coordinate.latitude,
-        longitude: spot?.coordinate.longitude,
-      });
+    if (__DEV__) console.log('[ExploreScreen] REPORT SUBMIT RESULT', result.success);
+    if (result.success) {
       // Trigger a safe refetch after 4 s — gives Supabase time to commit and works on
       // both iOS and Android (onDismiss is iOS-only and fires 5.8 s after submit).
       setTimeout(() => loadReports(), 4000);
     }
+    return result;
   }
 
   async function handleConfirmReport(reportId: string) {
@@ -492,6 +594,9 @@ export default function ExploreScreen() {
           <TouchableOpacity
             style={[styles.toggleBtn, activeTab === 'surf' && styles.toggleBtnActive]}
             onPress={() => setActiveTab('surf')}
+            accessibilityRole="tab"
+            accessibilityLabel="Beach"
+            accessibilityState={{ selected: activeTab === 'surf' }}
           >
             <Text style={[styles.toggleText, activeTab === 'surf' && styles.toggleTextActive]}>
               🏖️ Beach
@@ -500,6 +605,9 @@ export default function ExploreScreen() {
           <TouchableOpacity
             style={[styles.toggleBtn, activeTab === 'hike' && styles.toggleBtnActive]}
             onPress={() => setActiveTab('hike')}
+            accessibilityRole="tab"
+            accessibilityLabel="Hike"
+            accessibilityState={{ selected: activeTab === 'hike' }}
           >
             <Text style={[styles.toggleText, activeTab === 'hike' && styles.toggleTextActive]}>
               🥾 Hike
@@ -521,6 +629,16 @@ export default function ExploreScreen() {
           <ActivityIndicator size="small" color={colors.accent} style={styles.loadingSpinner} />
           <Text style={styles.loadingText}>
             {alertsLoading ? 'Fetching NOAA alerts…' : 'Updating conditions…'}
+          </Text>
+        </View>
+      )}
+
+      {reportsLoadFailed && (
+        <View style={styles.loadingBar}>
+          <Text style={styles.reportsStatusText}>
+            {dbReports.length > 0
+              ? 'Unable to refresh community reports · showing last available reports'
+              : 'Community reports unavailable'}
           </Text>
         </View>
       )}
@@ -559,9 +677,7 @@ export default function ExploreScreen() {
         visible={modalVisible}
         spotName={reportLabel}
         onClose={() => setModalVisible(false)}
-        onSubmit={(data) => {
-          handleSubmitReport(data);
-        }}
+        onSubmit={handleSubmitReport}
         onDismiss={() => setTimeout(() => loadReports(), 3000)}
       />
     </SafeAreaView>
@@ -637,6 +753,11 @@ const styles = StyleSheet.create({
     transform: [{ scale: 0.7 }],
   },
   loadingText: {
+    color: colors.textMuted,
+    fontSize: 11,
+    fontFamily: 'DMSans_400Regular',
+  },
+  reportsStatusText: {
     color: colors.textMuted,
     fontSize: 11,
     fontFamily: 'DMSans_400Regular',

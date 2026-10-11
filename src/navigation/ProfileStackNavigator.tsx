@@ -8,7 +8,9 @@ import EditProfileScreen from '../screens/profile/EditProfileScreen';
 import NotificationSettingsScreen from '../screens/profile/NotificationSettingsScreen';
 import MySavedSpotsScreen from '../screens/profile/MySavedSpotsScreen';
 import MyReportsScreen from '../screens/profile/MyReportsScreen';
+import BlockedUsersScreen from '../screens/profile/BlockedUsersScreen';
 import AboutGroundswellScreen from '../screens/profile/AboutGroundswellScreen';
+import CommunityGuidelinesScreen from '../screens/profile/CommunityGuidelinesScreen';
 import TermsOfServiceScreen from '../screens/profile/TermsOfServiceScreen';
 import PrivacyPolicyScreen from '../screens/profile/PrivacyPolicyScreen';
 
@@ -40,8 +42,12 @@ export default function ProfileStackNavigator() {
       return <MySavedSpotsScreen navigation={navigation} />;
     case 'MyReports':
       return <MyReportsScreen navigation={navigation} />;
+    case 'BlockedUsers':
+      return <BlockedUsersScreen navigation={navigation} />;
     case 'About':
       return <AboutGroundswellScreen navigation={navigation} />;
+    case 'CommunityGuidelines':
+      return <CommunityGuidelinesScreen navigation={navigation} />;
     case 'TermsOfService':
       return <TermsOfServiceScreen navigation={navigation} />;
     case 'PrivacyPolicy':

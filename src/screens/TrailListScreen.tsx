@@ -32,6 +32,7 @@ const CONDITION_COLORS: Record<TrailCondition, string> = {
   Dry: '#1a9e75',
   Muddy: '#e6a817',
   Icy: '#e03b2f',
+  Unavailable: colors.textMuted,
 };
 
 type DiffFilter = 'All' | HikeDifficulty;

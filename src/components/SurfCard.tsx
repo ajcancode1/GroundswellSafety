@@ -4,8 +4,6 @@ import {
   Text,
   StyleSheet,
   TouchableOpacity,
-  Pressable,
-  ActivityIndicator,
   Alert,
 } from 'react-native';
 import { SurfSpot, HAZARD_META } from '../data/surfSpots';
@@ -168,18 +166,6 @@ export default function SurfCard({ spot, onDropReport, isSelected }: SurfCardPro
         >
           <Text style={styles.reportBtnText}>📍 Drop a Report</Text>
         </TouchableOpacity>
-
-        <Pressable
-          style={[styles.hypeBtn, hyped && styles.hypeBtnActive]}
-          onPress={handleHype}
-          disabled={hypeLoading}
-        >
-          <Text style={styles.hypeEmoji}>🤙</Text>
-          {countLoading || hypeLoading
-            ? <ActivityIndicator size="small" color={colors.accent} style={styles.hypeSpinner} />
-            : <Text style={[styles.hypeCount, hyped && styles.hypeCountActive]}>{hype}</Text>
-          }
-        </Pressable>
       </View>
     </View>
   );

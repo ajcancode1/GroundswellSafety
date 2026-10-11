@@ -3,6 +3,8 @@ import { supabase } from './supabase';
 import { UserReport, ReportSource } from '../data/userReports';
 import { getExpiryMs } from '../utils/reportExpiry';
 import { formatElapsed } from './liveData';
+import { moderateText } from './textModeration';
+import { validateUsername, normalizeUsername } from './publicIdentity';
 
 function showError(fn: string, error: unknown) {
   const msg = error instanceof Error ? error.message : String((error as { message?: string })?.message ?? error);
@@ -10,6 +12,79 @@ function showError(fn: string, error: unknown) {
   // Never block TestFlight/production users with a popup for a background
   // Supabase/network failure — only surface it as an alert during local dev.
   if (__DEV__) Alert.alert(`Supabase Error — ${fn}`, msg);
+}
+
+// ── Profile / Username ──────────────────────────────────────────────────────
+// public.profiles only ever exposes `id` and `username` to these queries —
+// email is never selected here or anywhere else in the app; it always comes
+// from the Supabase Auth `user` object, not from this table. See
+// supabase/username_privacy.sql for the database-level enforcement of that.
+
+export interface Profile {
+  username: string | null;
+}
+
+export async function getMyProfile(userId: string): Promise<Profile | null> {
+  try {
+    const { data, error } = await supabase
+      .from('profiles')
+      .select('username')
+      .eq('id', userId)
+      .maybeSingle();
+    if (error) {
+      if (__DEV__) console.warn('[supabaseService] getMyProfile ERROR:', error);
+      return null;
+    }
+    return { username: (data as { username?: string | null } | null)?.username ?? null };
+  } catch (e) {
+    if (__DEV__) console.warn('[supabaseService] getMyProfile (exception)', e);
+    return null;
+  }
+}
+
+export interface UpdateUsernameResult {
+  success: boolean;
+  error?: string;
+  username?: string;
+}
+
+const UPDATE_USERNAME_FAILURE_MESSAGE = "Couldn't save your username. Please try again.";
+
+export async function updateUsername(userId: string, rawUsername: string): Promise<UpdateUsernameResult> {
+  const validation = validateUsername(rawUsername);
+  if (!validation.valid) {
+    return { success: false, error: validation.error };
+  }
+  const normalized = normalizeUsername(rawUsername);
+
+  // Checked immediately before the Supabase call — a rejected username is
+  // never sent.
+  const moderation = moderateText(normalized);
+  if (!moderation.allowed) {
+    return { success: false, error: moderation.message };
+  }
+
+  try {
+    const { data, error } = await supabase
+      .from('profiles')
+      .update({ username: normalized })
+      .eq('id', userId)
+      .select('username')
+      .single();
+    if (error) {
+      const code = String((error as { code?: string }).code ?? '');
+      if (code === '23505') {
+        return { success: false, error: 'That username is already taken. Please choose another.' };
+      }
+      showError('updateUsername', error);
+      return { success: false, error: UPDATE_USERNAME_FAILURE_MESSAGE };
+    }
+    if (!data) return { success: false, error: UPDATE_USERNAME_FAILURE_MESSAGE };
+    return { success: true, username: String((data as { username: string }).username) };
+  } catch (e) {
+    showError('updateUsername (exception)', e);
+    return { success: false, error: UPDATE_USERNAME_FAILURE_MESSAGE };
+  }
 }
 
 const HAZARD_DISPLAY: Record<string, { emoji: string; label: string }> = {
@@ -77,7 +152,7 @@ export function normalizeReportForMap(report: unknown): UserReport | null {
 
   const id = r.id != null ? String(r.id) : '';
   if (!id) {
-    console.warn('[normalizeReportForMap] SKIP missing id', r);
+    if (__DEV__) console.warn('[normalizeReportForMap] SKIP missing id', r);
     return null;
   }
 
@@ -89,7 +164,7 @@ export function normalizeReportForMap(report: unknown): UserReport | null {
   const longitude = typeof rawLng === 'number' ? rawLng : undefined;
 
   if (!isValidCoordNum(latitude, longitude)) {
-    console.warn('[normalizeReportForMap] SKIP invalid coordinates', id, latitude, longitude);
+    if (__DEV__) console.warn('[normalizeReportForMap] SKIP invalid coordinates', id, latitude, longitude);
     return null;
   }
 
@@ -159,10 +234,10 @@ export async function addHype(
   sessionId?: string,
 ): Promise<number> {
   const payload = { spot_id: spotId, spot_type: spotType, user_id: userId ?? null, session_id: sessionId ?? null };
-  console.log('[supabaseService] addHype request:', JSON.stringify(payload));
+  if (__DEV__) console.log('[supabaseService] addHype request:', JSON.stringify(payload));
   try {
     const result = await supabase.from('spot_hypes').insert(payload);
-    console.log('[supabaseService] addHype response:', JSON.stringify(result));
+    if (__DEV__) console.log('[supabaseService] addHype response:', JSON.stringify(result));
     if (result.error) {
       const code = String((result.error as any).code ?? '');
       const msg = String(result.error.message ?? '').toLowerCase();
@@ -194,7 +269,15 @@ const EMOJI_MAP: Record<string, string> = {
   general: '📍',
 };
 
-export async function submitReport(payload: ReportPayload): Promise<boolean> {
+const SUBMIT_REPORT_FAILURE_MESSAGE = "Couldn't submit your report. Please try again.";
+
+export async function submitReport(payload: ReportPayload): Promise<{ success: boolean; error?: string }> {
+  // Checked immediately before the Supabase call — a rejected note is never sent.
+  const noteCheck = moderateText(payload.note);
+  if (!noteCheck.allowed) {
+    return { success: false, error: noteCheck.message };
+  }
+
   const expiresAt = new Date(Date.now() + getExpiryMs(payload.hazardKey)).toISOString();
   const emoji = EMOJI_MAP[payload.hazardKey] ?? HAZARD_DISPLAY[payload.hazardKey]?.emoji ?? '📍';
   const row = {
@@ -209,39 +292,35 @@ export async function submitReport(payload: ReportPayload): Promise<boolean> {
     session_id: payload.sessionId ?? null,
     expires_at: expiresAt,
   };
-  console.log('[supabaseService] REPORT SUBMIT PAYLOAD', JSON.stringify(row));
   try {
     const { data, error } = await supabase.from('user_reports').insert(row).select('*').single();
-    console.log('[supabaseService] SUPABASE REPORT RESPONSE', JSON.stringify({ data, error }));
-    if (error) { showError('submitReport', error); return false; }
-    if (data) {
-      const normalized = normalizeReportForMap(dbRowToUserReport(data as Record<string, unknown>));
-      console.log('[supabaseService] NORMALIZED REPORT FOR MAP (insert result)', JSON.stringify(normalized));
-    }
-    return true;
-  } catch (e) { showError('submitReport (exception)', e); return false; }
+    if (error) { showError('submitReport', error); return { success: false, error: SUBMIT_REPORT_FAILURE_MESSAGE }; }
+    // `data` confirms the row was actually committed — this is the only point
+    // at which the caller may treat the report as successfully submitted.
+    if (!data) return { success: false, error: SUBMIT_REPORT_FAILURE_MESSAGE };
+    return { success: true };
+  } catch (e) { showError('submitReport (exception)', e); return { success: false, error: SUBMIT_REPORT_FAILURE_MESSAGE }; }
 }
 
 const GET_ACTIVE_REPORTS_TIMEOUT_MS = 8000;
 
+// Throws on a genuine fetch failure (RPC error, timeout, network exception) instead
+// of swallowing it to an empty array — callers need to tell "confirmed zero active
+// reports" apart from "we couldn't reach Supabase" so they don't show an empty
+// state (or a demo fallback) for what is actually a failed request.
 export async function getActiveReports(spotId: string, spotType: 'surf' | 'hike'): Promise<UserReport[]> {
   const params = { p_spot_id: spotId, p_spot_type: spotType };
-  console.log('[supabaseService] getActiveReports request:', params);
-  try {
-    const timeout = new Promise<never>((_, reject) =>
-      setTimeout(() => reject(new Error('getActiveReports timed out')), GET_ACTIVE_REPORTS_TIMEOUT_MS),
-    );
-    const result = await Promise.race([supabase.rpc('get_active_reports', params), timeout]);
-    console.log('[supabaseService] getActiveReports response:', JSON.stringify(result));
-    if (result.error) {
-      console.warn('[supabaseService] getActiveReports ERROR:', result.error);
-      return [];
-    }
-    return ((result.data as Record<string, unknown>[]) ?? []).map(dbRowToUserReport);
-  } catch (e) {
-    console.warn('[supabaseService] getActiveReports ERROR:', e);
-    return [];
+  if (__DEV__) console.log('[supabaseService] getActiveReports request:', params);
+  const timeout = new Promise<never>((_, reject) =>
+    setTimeout(() => reject(new Error('getActiveReports timed out')), GET_ACTIVE_REPORTS_TIMEOUT_MS),
+  );
+  const result = await Promise.race([supabase.rpc('get_active_reports', params), timeout]);
+  if (__DEV__) console.log('[supabaseService] getActiveReports response:', JSON.stringify(result));
+  if (result.error) {
+    console.warn('[supabaseService] getActiveReports ERROR:', result.error.message ?? result.error);
+    throw new Error(`getActiveReports failed: ${result.error.message ?? 'unknown error'}`);
   }
+  return ((result.data as Record<string, unknown>[]) ?? []).map(dbRowToUserReport);
 }
 
 export async function confirmReport(reportId: string, userId: string): Promise<boolean> {
@@ -434,10 +513,10 @@ export async function getBeachChatMessages(spotId: string, limit = 25): Promise<
   }
 }
 
-// Small, non-invasive spam guard — not moderation, just keeps the MVP from
-// being an obvious spam target for a link-only or slur-only post.
-const CHAT_BANNED_WORDS = ['viagra', 'porn', 'xxx'];
-
+// Small, non-invasive spam guard — not content moderation, just keeps the
+// MVP from being an obvious spam target for a link-only post. Content-based
+// rejection (hate speech, explicit content, threats, harassment, repetitive
+// spam) is handled by the shared moderateText() utility below.
 function looksLikeLinkOnlyMessage(message: string): boolean {
   const hasUrl = /https?:\/\/\S+|www\.\S+/i.test(message);
   if (!hasUrl) return false;
@@ -445,9 +524,29 @@ function looksLikeLinkOnlyMessage(message: string): boolean {
   return withoutUrls.length < 3;
 }
 
-function containsBannedWord(message: string): boolean {
-  const lower = message.toLowerCase();
-  return CHAT_BANNED_WORDS.some((w) => lower.includes(w));
+// ── Account Deletion ────────────────────────────────────────────────────────
+// Invokes the `delete-account` Edge Function. supabase-js automatically attaches
+// the caller's current session as the Authorization header, so the target user
+// is derived server-side from the verified JWT — this call never sends a user
+// id, and the function only ever deletes the caller's own account.
+
+export async function deleteAccount(): Promise<{ success: boolean; error?: string }> {
+  try {
+    const { data, error } = await supabase.functions.invoke('delete-account', {
+      method: 'POST',
+    });
+    if (error) {
+      if (__DEV__) console.warn('[supabaseService] deleteAccount ERROR:', error.message ?? error);
+      return { success: false, error: "We couldn't delete your account. Please try again." };
+    }
+    if (data && (data as { success?: boolean }).success) {
+      return { success: true };
+    }
+    return { success: false, error: "We couldn't delete your account. Please try again." };
+  } catch (e) {
+    if (__DEV__) console.warn('[supabaseService] deleteAccount (exception)', e);
+    return { success: false, error: "We couldn't delete your account. Please try again." };
+  }
 }
 
 export async function sendBeachChatMessage(params: {
@@ -463,12 +562,23 @@ export async function sendBeachChatMessage(params: {
   if (!message) return { success: false, error: 'Message is empty.' };
   if (message.length > CHAT_MESSAGE_MAX_LEN) return { success: false, error: 'Message is too long.' };
   if (looksLikeLinkOnlyMessage(message)) return { success: false, error: 'Message looks like spam.' };
-  if (containsBannedWord(message)) return { success: false, error: 'Message not allowed.' };
+
+  // Checked immediately before the Supabase call — a rejected message is
+  // never sent. There is currently no active UI path that sets a non-null
+  // displayName, but this is checked defensively since it's also a public,
+  // user-written field.
+  const displayName = params.displayName?.trim() || null;
+  const messageCheck = moderateText(message);
+  if (!messageCheck.allowed) return { success: false, error: messageCheck.message };
+  if (displayName) {
+    const nameCheck = moderateText(displayName);
+    if (!nameCheck.allowed) return { success: false, error: nameCheck.message };
+  }
 
   const row = {
     spot_id: spotId,
     message,
-    display_name: params.displayName?.trim() || null,
+    display_name: displayName,
     user_id: params.userId ?? null,
   };
 

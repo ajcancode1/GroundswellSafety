@@ -4,7 +4,6 @@ import { colors } from '../theme/colors';
 import { SurfSpot } from '../data/surfSpots';
 import { HikeTrail } from '../data/hikeTrails';
 import { UserReport } from '../data/userReports';
-import { isReportExpired } from '../utils/reportExpiry';
 import ConditionChip from './ConditionChip';
 
 interface Props {
@@ -15,72 +14,53 @@ interface Props {
   onHikePress: (trailId: string) => void;
 }
 
-function scoreSurf(spot: SurfSpot): number {
-  let score = 100;
-  if (spot.rating === 'PUMPING') score += 30;
-  else if (spot.rating === 'FAIR') score += 20;
-  else if (spot.rating === 'CLOSED') score -= 50;
-  score -= spot.hazards.length * 15;
-  if (spot.crowdLevel === 'packed') score -= 10;
-  return score;
+// Deterministic day-of-year rotation — NOT a quality/safety ranking. Picks
+// the same list index for everyone on the same calendar day, purely from
+// array position and date; never from rating, crowd level, hazards,
+// condition, or difficulty. This card is "here's a spot to check out," not
+// "we evaluated conditions and this is currently best."
+function pickFeaturedIndex(length: number): number {
+  if (length === 0) return -1;
+  const dayIndex = Math.floor(Date.now() / 86400000);
+  return dayIndex % length;
 }
 
-function scoreHike(trail: HikeTrail, activeReportCount: number): number {
-  let score = 100;
-  if (trail.condition === 'Dry') score += 20;
-  else if (trail.condition === 'Muddy') score -= 10;
-  else if (trail.condition === 'Icy') score -= 30;
-  score -= activeReportCount * 15;
-  if (trail.difficulty === 'Easy') score += 10;
-  else if (trail.difficulty === 'Hard') score -= 5;
-  return score;
-}
+export default function BestSpotCard({ surfSpots, hikeTrails, onSurfPress, onHikePress }: Props) {
+  const { featuredSurf, featuredHike } = useMemo(() => {
+    const surfIdx = pickFeaturedIndex(surfSpots.length);
+    const hikeIdx = pickFeaturedIndex(hikeTrails.length);
+    return {
+      featuredSurf: surfIdx >= 0 ? surfSpots[surfIdx] : undefined,
+      featuredHike: hikeIdx >= 0 ? hikeTrails[hikeIdx] : undefined,
+    };
+  }, [surfSpots, hikeTrails]);
 
-export default function BestSpotCard({ surfSpots, hikeTrails, userReports, onSurfPress, onHikePress }: Props) {
-  const { bestSurf, bestHike } = useMemo(() => {
-    const activeReports = userReports.filter(r => !isReportExpired(r));
-
-    const hikeReportCounts: Record<string, number> = {};
-    for (const r of activeReports) {
-      if (r.type === 'hike') {
-        hikeReportCounts[r.spotId] = (hikeReportCounts[r.spotId] ?? 0) + 1;
-      }
-    }
-
-    const rankedSurf = [...surfSpots].sort((a, b) => scoreSurf(b) - scoreSurf(a));
-    const rankedHike = [...hikeTrails].sort(
-      (a, b) => scoreHike(b, hikeReportCounts[b.id] ?? 0) - scoreHike(a, hikeReportCounts[a.id] ?? 0),
-    );
-
-    return { bestSurf: rankedSurf[0], bestHike: rankedHike[0] };
-  }, [surfSpots, hikeTrails, userReports]);
-
-  if (!bestSurf || !bestHike) return null;
+  if (!featuredSurf || !featuredHike) return null;
 
   return (
     <View style={styles.card}>
       <View style={styles.headerRow}>
-        <Text style={styles.title}>🏆 Best Today</Text>
+        <Text style={styles.title}>📍 Featured Spots</Text>
       </View>
 
       <View style={styles.contentRow}>
-        <TouchableOpacity style={styles.side} onPress={() => onSurfPress(bestSurf.id)} activeOpacity={0.75}>
+        <TouchableOpacity style={styles.side} onPress={() => onSurfPress(featuredSurf.id)} activeOpacity={0.75}>
           <Text style={styles.sideIcon}>🏄</Text>
-          <Text style={styles.sideName} numberOfLines={1}>{bestSurf.name}</Text>
-          <Text style={styles.sideDetail}>{bestSurf.waveHeight}</Text>
+          <Text style={styles.sideName} numberOfLines={1}>{featuredSurf.name}</Text>
+          <Text style={styles.sideDetail}>{featuredSurf.waveHeight}</Text>
         </TouchableOpacity>
 
         <View style={styles.divider} />
 
-        <TouchableOpacity style={styles.side} onPress={() => onHikePress(bestHike.id)} activeOpacity={0.75}>
+        <TouchableOpacity style={styles.side} onPress={() => onHikePress(featuredHike.id)} activeOpacity={0.75}>
           <Text style={styles.sideIcon}>🥾</Text>
-          <Text style={styles.sideName} numberOfLines={1}>{bestHike.name}</Text>
-          <Text style={styles.sideDetail}>{bestHike.distance}</Text>
-          <ConditionChip condition={bestHike.condition} compact />
+          <Text style={styles.sideName} numberOfLines={1}>{featuredHike.name}</Text>
+          <Text style={styles.sideDetail}>{featuredHike.distance}</Text>
+          <ConditionChip condition={featuredHike.condition} compact />
         </TouchableOpacity>
       </View>
 
-      <Text style={styles.subtitle}>Updated based on current conditions and hazard reports</Text>
+      <Text style={styles.subtitle}>Quick access to beaches and trails</Text>
     </View>
   );
 }

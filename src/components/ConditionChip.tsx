@@ -12,6 +12,7 @@ const CONDITION_CONFIG: Record<TrailCondition, { color: string; emoji: string }>
   Dry: { color: colors.accent, emoji: '☀️' },
   Muddy: { color: colors.ratingFair, emoji: '💧' },
   Icy: { color: '#5bb8e8', emoji: '🧊' },
+  Unavailable: { color: colors.textMuted, emoji: '❔' },
 };
 
 export default function ConditionChip({ condition, compact }: ConditionChipProps) {

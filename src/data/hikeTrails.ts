@@ -1,7 +1,9 @@
 import type { ReportSource } from './userReports';
 
 export type HikeDifficulty = 'Easy' | 'Moderate' | 'Hard';
-export type TrailCondition = 'Dry' | 'Muddy' | 'Icy';
+// 'Unavailable' — no legitimate live weather-code basis for a condition
+// estimate this cycle. Never silently falls back to the static seed value.
+export type TrailCondition = 'Dry' | 'Muddy' | 'Icy' | 'Unavailable';
 export type HikeHazard =
   | 'deer_ticks'
   | 'snake'
@@ -10,6 +12,16 @@ export type HikeHazard =
   | 'lightning'
   | 'high_wind'
   | 'fire_risk';
+
+// Compact, per-metric source/freshness captions for the live-enriched trail
+// (see ExploreScreen's liveHikeTrails). Absent when a metric has no
+// legitimate live source this cycle.
+export interface HikeTrailLiveMeta {
+  temperatureCaption?: string;
+  // Present only when condition is a genuine weather-code-based estimate —
+  // always compactly labeled as an estimate, never presented as observed.
+  conditionCaption?: string;
+}
 
 export interface HikeTrail {
   id: string;
@@ -26,6 +38,8 @@ export interface HikeTrail {
   lastUpdated: string;
   elevation: string;
   estimatedTime: string;
+  // Present only on live-enriched trails (see ExploreScreen.liveHikeTrails).
+  liveMeta?: HikeTrailLiveMeta;
 }
 
 export const HIKE_HAZARD_META: Record<HikeHazard, { emoji: string; label: string; source: ReportSource }> = {

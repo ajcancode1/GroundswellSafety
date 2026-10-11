@@ -36,8 +36,16 @@ class ErrorBoundary extends React.Component<
   }
 
   componentDidCatch(error: Error, info: React.ErrorInfo) {
-    console.error('[Groundswell] Unhandled crash:', error, info);
+    if (__DEV__) console.error('[Groundswell] Unhandled crash:', error, info);
   }
+
+  handleRestart = () => {
+    Updates.reloadAsync().catch((e) => {
+      // Reload isn't available in every runtime (e.g. Expo Go) — fail quietly
+      // instead of leaving an unhandled promise rejection behind.
+      if (__DEV__) console.warn('[Groundswell] Updates.reloadAsync failed', e);
+    });
+  };
 
   render() {
     if (this.state.hasError) {
@@ -47,7 +55,7 @@ class ErrorBoundary extends React.Component<
           <Text style={crashStyles.message}>Something went wrong.</Text>
           <TouchableOpacity
             style={crashStyles.button}
-            onPress={() => Updates.reloadAsync()}
+            onPress={this.handleRestart}
             activeOpacity={0.8}
           >
             <Text style={crashStyles.buttonText}>Tap to restart</Text>
@@ -96,7 +104,7 @@ const crashStyles = StyleSheet.create({
 });
 
 export default function App() {
-  const [fontsLoaded] = useFonts({
+  const [fontsLoaded, fontError] = useFonts({
     Syne_400Regular,
     Syne_600SemiBold,
     Syne_700Bold,
@@ -106,15 +114,35 @@ export default function App() {
     DMSans_700Bold,
   });
 
+  useEffect(() => {
+    if (fontError && __DEV__) {
+      console.warn('[Groundswell] Custom font loading failed — continuing with system font fallback', fontError);
+    }
+  }, [fontError]);
+
   const [showOnboarding, setShowOnboarding] = useState<boolean | null>(null);
 
   useEffect(() => {
-    AsyncStorage.getItem(ONBOARDING_KEY).then(val => {
-      setShowOnboarding(val !== 'true');
-    });
+    let cancelled = false;
+    (async () => {
+      let val: string | null = null;
+      try {
+        val = await AsyncStorage.getItem(ONBOARDING_KEY);
+      } catch (e) {
+        // Storage failure — fall back to showing onboarding (same as a fresh
+        // install with no stored flag) rather than hanging on the spinner.
+        if (__DEV__) console.warn('[Groundswell] Failed to read onboarding flag', e);
+      } finally {
+        if (!cancelled) setShowOnboarding(val !== 'true');
+      }
+    })();
+    return () => { cancelled = true; };
   }, []);
 
-  if (!fontsLoaded || showOnboarding === null) {
+  // A font-loading error means useFonts will never flip fontsLoaded to true —
+  // without this, that alone would spin forever. Treat a load error the same
+  // as "done" and let RN fall back to its default system font per Text style.
+  if ((!fontsLoaded && !fontError) || showOnboarding === null) {
     return (
       <View style={styles.loading}>
         <ActivityIndicator color={colors.accent} size="large" />

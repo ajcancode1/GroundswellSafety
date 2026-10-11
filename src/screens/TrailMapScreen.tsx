@@ -22,16 +22,38 @@ import MapView, { Marker, Polyline } from 'react-native-maps';
 import type { Region as MapRegion } from 'react-native-maps';
 import * as Location from 'expo-location';
 import { useFocusEffect } from '@react-navigation/native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { HikeTrail, HikeDifficulty, TrailCondition, HIKE_HAZARD_META } from '../data/hikeTrails';
 import { UserReport } from '../data/userReports';
-import { getExpiryMs } from '../utils/reportExpiry';
+import { getExpiryMs, formatTimeUntilExpiry } from '../utils/reportExpiry';
 import { colors } from '../theme/colors';
 import { useAuth } from '../context/AuthContext';
 import { getHypeCount, addHype, deleteReport, normalizeReportForMap } from '../lib/supabaseService';
+import ReportBlockMenu from '../components/ReportBlockMenu';
+import BeachLocalChat from '../components/BeachLocalChat';
 
-const SHEET_HEIGHT = 420;
-const STRIP_HEIGHT = 72;
-const COLLAPSED_OFFSET = SHEET_HEIGHT - STRIP_HEIGHT; // 348 — shows handle + trail name
+// Tall enough to contain the full collapsed header — handle, the explicit
+// back/collapse controls row, and the name/meta row — with nothing clipped.
+const STRIP_HEIGHT = 112;
+
+const SOURCE_LABEL: Record<string, string> = {
+  official: '🛡️ Official',
+  community: '👤 Community',
+  confirmed: '✓ Confirmed',
+};
+
+const SOURCE_COLOR: Record<string, string> = {
+  official: '#4a9eff',
+  community: colors.textMuted,
+  confirmed: colors.accent,
+};
+
+const CONDITION_EMOJI: Record<TrailCondition, string> = {
+  Dry: '🌿',
+  Muddy: '💧',
+  Icy: '🧊',
+  Unavailable: '❔',
+};
 
 const TRAIL_MAP_STYLE = [
   { elementType: 'geometry', stylers: [{ color: '#0d1b2a' }] },
@@ -59,6 +81,7 @@ const CONDITION_COLORS: Record<TrailCondition, string> = {
   Dry: '#1a9e75',
   Muddy: '#e6a817',
   Icy: '#e03b2f',
+  Unavailable: colors.textMuted,
 };
 
 const DIFFICULTY_COLORS: Record<HikeDifficulty, string> = {
@@ -211,8 +234,19 @@ interface Props {
 
 function TrailMapScreen({ trail, userReports, onBack, onDropReport, externalHypeCount, onHype }: Props) {
   const { user, sessionId } = useAuth();
+  const insets = useSafeAreaInsets();
+  // Measured from this screen's own rendered container via onLayout below — NOT the
+  // device window. TrailMapScreen renders inside ExploreScreen's mapContainer, which is
+  // already smaller than the full window (top bar, best-spot card, alert banner, and the
+  // bottom tab bar outside this screen all take space that never belongs to this view).
+  // Sizing off window height let the expanded hub overflow its real parent and get
+  // clipped behind the header/tab bar, with a ScrollView whose bounding box was wrong.
+  const [containerHeight, setContainerHeight] = useState(0);
+  const hasPositionedSheetRef = useRef(false);
+  const SHEET_HEIGHT = containerHeight > 0 ? Math.round(containerHeight * 0.8) : 0;
+  const COLLAPSED_OFFSET = Math.max(0, SHEET_HEIGHT - STRIP_HEIGHT);
   const mapRef = useRef<MapView>(null);
-  const sheetAnim = useRef(new Animated.Value(SHEET_HEIGHT + 60)).current;
+  const sheetAnim = useRef(new Animated.Value(60)).current;
   const [sheetExpanded, setSheetExpanded] = useState(false);
 
   const [placingMode, setPlacingMode] = useState<PlacingMode>('idle');
@@ -364,16 +398,31 @@ function TrailMapScreen({ trail, userReports, onBack, onDropReport, externalHype
   const collapseSheet = useCallback(() => {
     setSheetExpanded(false);
     Animated.spring(sheetAnim, { toValue: COLLAPSED_OFFSET, useNativeDriver: true, tension: 65, friction: 11 }).start();
-  }, [sheetAnim]);
+  }, [sheetAnim, COLLAPSED_OFFSET]);
 
   const toggleSheet = useCallback(() => {
     if (sheetExpanded) collapseSheet(); else expandSheet();
   }, [sheetExpanded, collapseSheet, expandSheet]);
 
-  // Open sheet in collapsed state on mount
+  // Position the sheet once its real container height is known (see containerHeight/
+  // onLayout above). Snaps instantly on the first measurement — no spring animation —
+  // so there's no visible jump from the 0-height guess before layout runs. If the
+  // container is measured again later with a different height (e.g. rotation), re-snap
+  // with a spring while preserving whichever expand/collapse state is currently active.
   useEffect(() => {
-    Animated.spring(sheetAnim, { toValue: COLLAPSED_OFFSET, useNativeDriver: true, tension: 65, friction: 11 }).start();
-  }, []);
+    if (containerHeight <= 0 || navMode) return;
+    if (!hasPositionedSheetRef.current) {
+      hasPositionedSheetRef.current = true;
+      sheetAnim.setValue(COLLAPSED_OFFSET);
+      return;
+    }
+    Animated.spring(sheetAnim, {
+      toValue: sheetExpanded ? 0 : COLLAPSED_OFFSET,
+      useNativeDriver: true,
+      tension: 65,
+      friction: 11,
+    }).start();
+  }, [containerHeight]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Hide/show sheet when entering/exiting nav mode
   useEffect(() => {
@@ -582,7 +631,10 @@ function TrailMapScreen({ trail, userReports, onBack, onDropReport, externalHype
   }
 
   return (
-    <View style={styles.container}>
+    <View
+      style={styles.container}
+      onLayout={(e) => setContainerHeight(e.nativeEvent.layout.height)}
+    >
       <MapView
         ref={mapRef}
         style={StyleSheet.absoluteFillObject}
@@ -762,98 +814,223 @@ function TrailMapScreen({ trail, userReports, onBack, onDropReport, externalHype
         </View>
       )}
 
-      {/* ── Collapsible bottom sheet ── */}
-      <Animated.View style={[styles.sheet, { transform: [{ translateY: sheetAnim }] }]}>
+      {/* ── Collapsible bottom sheet — the trail hub ── */}
+      <Animated.View style={[styles.sheet, { height: SHEET_HEIGHT, transform: [{ translateY: sheetAnim }] }]}>
 
-        {/* Tappable strip: drag handle + trail name (always visible when collapsed) */}
-        <TouchableOpacity onPress={toggleSheet} activeOpacity={0.75} style={styles.sheetCollapseArea}>
+        {/* Header strip: drag handle + explicit controls (always visible when collapsed) */}
+        <View style={styles.sheetCollapseArea}>
           <View style={styles.sheetHandle} />
-          <View style={styles.sheetHeaderRow}>
+
+          {/* Obvious, explicit controls — not just a tap-anywhere strip: a clearly
+              labeled back button (returns to the trail list) and a clearly labeled
+              collapse/expand button, each an independent tap target. */}
+          <View style={styles.hubControlsRow}>
+            <TouchableOpacity
+              onPress={onBack}
+              style={styles.hubBackBtn}
+              hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+              activeOpacity={0.75}
+              accessibilityRole="button"
+              accessibilityLabel="Back to trail list"
+            >
+              <Text style={styles.hubBackBtnText}>‹ Trails</Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              onPress={toggleSheet}
+              style={styles.hubToggleBtn}
+              hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+              activeOpacity={0.75}
+              accessibilityRole="button"
+              accessibilityLabel={sheetExpanded ? 'Collapse trail hub' : 'Expand trail hub'}
+            >
+              <Text style={styles.hubToggleBtnText}>
+                {sheetExpanded ? '▾ Collapse' : '▴ Expand'}
+              </Text>
+            </TouchableOpacity>
+          </View>
+
+          <TouchableOpacity onPress={toggleSheet} activeOpacity={0.75} style={styles.sheetHeaderRow}>
             <View style={styles.sheetHeaderLeft}>
               <Text style={styles.sheetName} numberOfLines={1}>{trail.name}</Text>
-              <Text style={styles.sheetMeta}>{trail.location} · {trail.lastUpdated}</Text>
+              <Text style={styles.sheetMeta} numberOfLines={1}>
+                {trail.location} · {CONDITION_EMOJI[trail.condition as TrailCondition] ?? '❔'} {trail.condition}
+              </Text>
             </View>
             <View style={styles.sheetHeaderRight}>
               <View style={[styles.diffBadge, { backgroundColor: DIFFICULTY_COLORS[trail.difficulty as HikeDifficulty] ?? '#5a6a7e' }]}>
                 <Text style={styles.diffBadgeText}>{trail.difficulty.toUpperCase()}</Text>
               </View>
-              <Text style={styles.expandChevron}>{sheetExpanded ? '▼' : '▲'}</Text>
             </View>
-          </View>
-        </TouchableOpacity>
-
-        {/* Expandable content (hidden by translateY when collapsed) */}
-        <View style={styles.statsRow}>
-          <View style={styles.statItem}>
-            <Text style={styles.statIcon}>📏</Text>
-            <Text style={styles.statValue}>{trail.distance}</Text>
-            <Text style={styles.statLabel}>Distance</Text>
-          </View>
-          <View style={styles.statDivider} />
-          <View style={styles.statItem}>
-            <Text style={styles.statIcon}>⛰️</Text>
-            <Text style={styles.statValue}>{trail.elevation}</Text>
-            <Text style={styles.statLabel}>Gain</Text>
-          </View>
-          <View style={styles.statDivider} />
-          <View style={styles.statItem}>
-            <Text style={styles.statIcon}>⏱️</Text>
-            <Text style={styles.statValue}>{trail.estimatedTime}</Text>
-            <Text style={styles.statLabel}>Est. Time</Text>
-          </View>
-          <View style={styles.statDivider} />
-          <View style={styles.statItem}>
-            <Text style={styles.statIcon}>🌡️</Text>
-            <Text style={styles.statValue}>{trail.temperature}</Text>
-            <Text style={styles.statLabel}>Temp</Text>
-          </View>
-        </View>
-
-        <View style={styles.badgeRowWrap}>
-          <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.badgeScroll}>
-            <View style={[styles.badge, { borderColor: conditionColor }]}>
-              <Text style={[styles.badgeText, { color: conditionColor }]}>🌿 {trail.condition}</Text>
-            </View>
-            {trail.hazards.map((h) => (
-              <View key={h} style={styles.badge}>
-                <Text style={styles.badgeText}>
-                  {HIKE_HAZARD_META[h].emoji} {HIKE_HAZARD_META[h].label}
-                </Text>
-              </View>
-            ))}
-            {trailReports.map((r) => {
-              const isOwn = r.sessionId === sessionId || (!!user?.id && r.userId === user.id);
-              return (
-                <View key={r.id} style={[styles.badge, styles.badgeReport]}>
-                  <Text style={styles.badgeText}>{r.emoji} {r.label}</Text>
-                  {isOwn && (
-                    <TouchableOpacity
-                      onPress={() => handleDeleteReport(r)}
-                      hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-                    >
-                      <Text style={styles.badgeDeleteX}>✕</Text>
-                    </TouchableOpacity>
-                  )}
-                </View>
-              );
-            })}
-          </ScrollView>
-          <TouchableOpacity
-            style={[styles.hypeBox, hyped && styles.hypeBoxActive]}
-            onPress={handleHype}
-            activeOpacity={0.75}
-          >
-            <Text style={styles.hypeEmoji}>🔥</Text>
-            <Text style={[styles.hypeNum, hyped && styles.hypeNumActive]}>{hypeCount}</Text>
           </TouchableOpacity>
         </View>
 
-        <TouchableOpacity style={styles.navigateBtn} onPress={startNav} activeOpacity={0.85}>
-          <Text style={styles.navigateBtnText}>🧭  Navigate</Text>
-        </TouchableOpacity>
+        {/* Expandable, scrollable hub content (hidden by translateY when collapsed) */}
+        <ScrollView
+          style={styles.hubScroll}
+          contentContainerStyle={[styles.hubScrollContent, { paddingBottom: insets.bottom + 24 }]}
+          showsVerticalScrollIndicator={false}
+        >
+          {/* Trail Overview — static trail facts */}
+          <View style={styles.sectionCard}>
+            <Text style={styles.sectionTitle}>Trail Overview</Text>
+            <View style={styles.statsRow}>
+              <View style={styles.statItem}>
+                <Text style={styles.statIcon}>📏</Text>
+                <Text style={styles.statValue}>{trail.distance}</Text>
+                <Text style={styles.statLabel}>Distance</Text>
+              </View>
+              <View style={styles.statDivider} />
+              <View style={styles.statItem}>
+                <Text style={styles.statIcon}>🥾</Text>
+                <Text style={[styles.statValue, { color: DIFFICULTY_COLORS[trail.difficulty as HikeDifficulty] ?? colors.text }]}>
+                  {trail.difficulty}
+                </Text>
+                <Text style={styles.statLabel}>Difficulty</Text>
+              </View>
+              <View style={styles.statDivider} />
+              <View style={styles.statItem}>
+                <Text style={styles.statIcon}>⛰️</Text>
+                <Text style={styles.statValue}>{trail.elevation}</Text>
+                <Text style={styles.statLabel}>Elev. Gain</Text>
+              </View>
+              <View style={styles.statDivider} />
+              <View style={styles.statItem}>
+                <Text style={styles.statIcon}>⏱️</Text>
+                <Text style={styles.statValue}>{trail.estimatedTime}</Text>
+                <Text style={styles.statLabel}>Est. Time</Text>
+              </View>
+            </View>
+          </View>
 
-        <TouchableOpacity style={styles.dropReportBtn} onPress={() => onDropReport(trail.id)}>
-          <Text style={styles.dropReportBtnText}>Drop a Report</Text>
+          {/* Current Weather — Open-Meteo temperature with real freshness; condition
+              is always a weather-code-based estimate, never an observed reading */}
+          <View style={styles.sectionCard}>
+            <View style={styles.sectionHeaderRow}>
+              <Text style={styles.sectionTitle}>Current Weather</Text>
+              <Text style={styles.sectionFreshness}>
+                {trail.lastUpdated === 'Unavailable' ? 'Weather unavailable' : `Updated ${trail.lastUpdated}`}
+              </Text>
+            </View>
+            <View style={styles.statsRow}>
+              <View style={styles.statItem}>
+                <Text style={styles.statIcon}>🌡️</Text>
+                <Text style={styles.statValue}>{trail.temperature}</Text>
+                <Text style={styles.statLabel}>Temperature</Text>
+              </View>
+              <View style={styles.statDivider} />
+              <View style={styles.statItem}>
+                <Text style={styles.statIcon}>{CONDITION_EMOJI[trail.condition as TrailCondition] ?? '❔'}</Text>
+                <Text style={[styles.statValue, { color: conditionColor }]}>{trail.condition}</Text>
+                <Text style={styles.statLabel}>
+                  {trail.liveMeta?.conditionCaption ? 'Weather Est.' : 'Condition'}
+                </Text>
+              </View>
+            </View>
+          </View>
+
+          {/* Safety Conditions — hazards are this trail's static profile info;
+              condition is a weather-based estimate; neither is a live alert feed */}
+          <View style={styles.sectionCard}>
+            <Text style={styles.sectionTitle}>Safety Conditions</Text>
+            <Text style={styles.sectionSubtitle}>
+              Hazards are from this trail's profile; condition is a weather-based estimate. Not a live alert feed.
+            </Text>
+            <View style={styles.safetyBadgeRow}>
+              <View style={[styles.safetyBadge, { borderColor: conditionColor }]}>
+                <Text style={[styles.badgeText, { color: conditionColor }]}>
+                  {CONDITION_EMOJI[trail.condition as TrailCondition] ?? '❔'}{' '}
+                  {trail.condition === 'Unavailable' ? 'Condition unavailable' : `${trail.condition} (estimate)`}
+                </Text>
+              </View>
+              {trail.hazards.map((h) => (
+                <View key={h} style={styles.safetyBadge}>
+                  <Text style={styles.badgeText}>
+                    {HIKE_HAZARD_META[h].emoji} {HIKE_HAZARD_META[h].label}
+                  </Text>
+                </View>
+              ))}
+            </View>
+          </View>
+
+          <TouchableOpacity style={styles.dropReportBtn} onPress={() => onDropReport(trail.id)} activeOpacity={0.85}>
+            <Text style={styles.dropReportBtnText}>Drop a Report</Text>
+          </TouchableOpacity>
+
+          {/* Community Reports — live, trail-scoped only */}
+          <View style={styles.sectionCard}>
+            <Text style={styles.sectionTitle}>Community Reports</Text>
+            <Text style={styles.sectionSubtitle}>User-submitted reports, not official alerts.</Text>
+            {trailReports.length === 0 ? (
+              <Text style={styles.communityEmptyText}>No community reports for this trail yet.</Text>
+            ) : (
+              trailReports.map((r) => {
+                const isOwn = r.sessionId === sessionId || (!!user?.id && r.userId === user.id);
+                const expiryText = formatTimeUntilExpiry(r);
+                const srcLabel = r.source ? SOURCE_LABEL[r.source] : null;
+                const srcColor = r.source ? SOURCE_COLOR[r.source] : colors.textMuted;
+                return (
+                  <View key={r.id} style={styles.communityReportRow}>
+                    <Text style={styles.communityReportEmoji}>{r.emoji}</Text>
+                    <View style={styles.communityReportBody}>
+                      <View style={styles.communityReportTitleRow}>
+                        <Text style={styles.communityReportLabel}>{r.label}</Text>
+                        {isOwn ? (
+                          <TouchableOpacity
+                            onPress={() => handleDeleteReport(r)}
+                            hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                          >
+                            <Text style={styles.badgeDeleteX}>✕ Remove</Text>
+                          </TouchableOpacity>
+                        ) : (
+                          <ReportBlockMenu
+                            contentType="safety_report"
+                            contentId={r.id}
+                            authorUserId={r.userId ?? null}
+                            isOwnContent={false}
+                          />
+                        )}
+                      </View>
+                      {r.note ? (
+                        <Text style={styles.communityReportNote} numberOfLines={2}>{r.note}</Text>
+                      ) : null}
+                      <View style={styles.communityReportMetaRow}>
+                        {srcLabel && (
+                          <Text style={[styles.communityReportSource, { color: srcColor }]}>{srcLabel}</Text>
+                        )}
+                        {expiryText && (
+                          <Text style={styles.communityReportExpiry}>{expiryText}</Text>
+                        )}
+                      </View>
+                    </View>
+                  </View>
+                );
+              })
+            )}
+          </View>
+
+          {/* Trail Local Chat — same Local Chat implementation/storage as the beach hub.
+              Namespaced as `trail:<trailId>` (not the raw trail id) so trail messages
+              can never collide with a beach's raw spot_id, even if IDs were ever reused. */}
+          <View style={styles.sectionCard}>
+            <BeachLocalChat
+              spotId={`trail:${trail.id}`}
+              spotName={trail.name}
+              title="Trail Local Chat"
+              helperText="Share trail updates. Always follow posted signage and trail rules."
+            />
+          </View>
+        </ScrollView>
+
+        {/* View Featured Route — pinned outside the scroll area so it's always reachable */}
+        <Text style={styles.routeDisclaimerText}>
+          Featured route only. This area may contain additional trails. Follow posted maps and signs.
+        </Text>
+        <TouchableOpacity
+          style={[styles.navigateBtn, { marginBottom: Math.max(10, insets.bottom) }]}
+          onPress={startNav}
+          activeOpacity={0.85}
+        >
+          <Text style={styles.navigateBtnText}>🧭  View Featured Route</Text>
         </TouchableOpacity>
       </Animated.View>
 
@@ -1145,12 +1322,10 @@ const styles = StyleSheet.create({
     bottom: 0,
     left: 0,
     right: 0,
-    height: SHEET_HEIGHT,
     backgroundColor: colors.backgroundCard,
     borderTopLeftRadius: 24,
     borderTopRightRadius: 24,
     paddingHorizontal: 20,
-    paddingBottom: 30,
     borderTopWidth: 1,
     borderColor: colors.border,
     shadowColor: '#000',
@@ -1162,7 +1337,13 @@ const styles = StyleSheet.create({
   sheetCollapseArea: {
     paddingTop: 8,
     paddingBottom: 4,
-    marginBottom: 10,
+    marginBottom: 6,
+  },
+  hubScroll: {
+    flex: 1,
+  },
+  hubScrollContent: {
+    paddingTop: 4,
   },
   sheetHandle: {
     width: 40,
@@ -1171,6 +1352,38 @@ const styles = StyleSheet.create({
     borderRadius: 2,
     alignSelf: 'center',
     marginBottom: 12,
+  },
+  hubControlsRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginBottom: 10,
+  },
+  hubBackBtn: {
+    backgroundColor: colors.backgroundElevated,
+    borderRadius: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+    borderWidth: 1,
+    borderColor: colors.border,
+  },
+  hubBackBtnText: {
+    color: colors.text,
+    fontSize: 13,
+    fontFamily: 'DMSans_700Bold',
+  },
+  hubToggleBtn: {
+    backgroundColor: colors.backgroundElevated,
+    borderRadius: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+    borderWidth: 1,
+    borderColor: colors.border,
+  },
+  hubToggleBtnText: {
+    color: colors.accentLight,
+    fontSize: 13,
+    fontFamily: 'DMSans_700Bold',
   },
   sheetHeaderRow: {
     flexDirection: 'row',
@@ -1205,10 +1418,51 @@ const styles = StyleSheet.create({
     fontFamily: 'DMSans_700Bold',
     letterSpacing: 0.5,
   },
-  expandChevron: {
-    color: colors.textMuted,
+  headerHypeText: {
+    color: colors.textSecondary,
     fontSize: 11,
     fontFamily: 'DMSans_700Bold',
+  },
+
+  // ── Trail hub sections ──
+  sectionCard: {
+    marginBottom: 14,
+  },
+  sectionHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 2,
+  },
+  sectionTitle: {
+    color: colors.text,
+    fontSize: 13,
+    fontFamily: 'DMSans_700Bold',
+    marginBottom: 2,
+  },
+  sectionSubtitle: {
+    color: colors.textMuted,
+    fontSize: 10,
+    fontFamily: 'DMSans_400Regular',
+    marginBottom: 10,
+  },
+  sectionFreshness: {
+    color: colors.textMuted,
+    fontSize: 10,
+    fontFamily: 'DMSans_400Regular',
+  },
+  safetyBadgeRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+  },
+  safetyBadge: {
+    backgroundColor: colors.backgroundElevated,
+    borderRadius: 7,
+    paddingHorizontal: 9,
+    paddingVertical: 5,
+    borderWidth: 1,
+    borderColor: colors.border,
   },
 
   statsRow: {
@@ -1216,7 +1470,6 @@ const styles = StyleSheet.create({
     backgroundColor: colors.backgroundElevated,
     borderRadius: 14,
     paddingVertical: 11,
-    marginBottom: 11,
     borderWidth: 1,
     borderColor: colors.border,
   },
@@ -1242,27 +1495,6 @@ const styles = StyleSheet.create({
     marginVertical: 6,
   },
 
-  badgeRowWrap: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    marginBottom: 12,
-    gap: 8,
-  },
-  badgeScroll: { flex: 1 },
-  badge: {
-    backgroundColor: colors.backgroundElevated,
-    borderRadius: 7,
-    paddingHorizontal: 9,
-    paddingVertical: 5,
-    marginRight: 6,
-    borderWidth: 1,
-    borderColor: colors.border,
-  },
-  badgeReport: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-  },
   badgeText: {
     color: colors.textSecondary,
     fontSize: 11,
@@ -1275,6 +1507,7 @@ const styles = StyleSheet.create({
   },
   hypeBox: {
     flexDirection: 'row',
+    alignSelf: 'flex-start',
     alignItems: 'center',
     gap: 4,
     backgroundColor: colors.backgroundElevated,
@@ -1283,6 +1516,7 @@ const styles = StyleSheet.create({
     borderRadius: 9,
     borderWidth: 1,
     borderColor: colors.border,
+    marginBottom: 14,
   },
   hypeBoxActive: {
     borderColor: colors.accent,
@@ -1298,12 +1532,71 @@ const styles = StyleSheet.create({
     color: colors.accentLight,
   },
 
+  // Community Reports — visually distinct (dashed border) from the trail-profile
+  // stats above so users don't mistake crowdsourced reports for official alerts.
+  communityEmptyText: {
+    color: colors.textMuted,
+    fontSize: 12,
+    fontFamily: 'DMSans_400Regular',
+  },
+  communityReportRow: {
+    flexDirection: 'row',
+    gap: 10,
+    paddingVertical: 8,
+    borderTopWidth: 1,
+    borderTopColor: 'rgba(255,255,255,0.06)',
+  },
+  communityReportEmoji: {
+    fontSize: 20,
+  },
+  communityReportBody: {
+    flex: 1,
+  },
+  communityReportTitleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  communityReportLabel: {
+    color: colors.text,
+    fontSize: 12,
+    fontFamily: 'DMSans_700Bold',
+  },
+  communityReportNote: {
+    color: colors.textSecondary,
+    fontSize: 11,
+    fontFamily: 'DMSans_400Regular',
+    marginTop: 2,
+  },
+  communityReportMetaRow: {
+    flexDirection: 'row',
+    gap: 8,
+    marginTop: 4,
+  },
+  communityReportSource: {
+    fontSize: 10,
+    fontFamily: 'DMSans_500Medium',
+  },
+  communityReportExpiry: {
+    color: colors.textMuted,
+    fontSize: 10,
+    fontFamily: 'DMSans_400Regular',
+  },
+
+  routeDisclaimerText: {
+    color: colors.textMuted,
+    fontSize: 10,
+    fontFamily: 'DMSans_400Regular',
+    textAlign: 'center',
+    marginTop: 10,
+    marginBottom: 8,
+    paddingHorizontal: 12,
+  },
   navigateBtn: {
     backgroundColor: '#1251a3',
     borderRadius: 14,
     paddingVertical: 15,
     alignItems: 'center',
-    marginBottom: 10,
     borderWidth: 1,
     borderColor: '#2a7adb',
     shadowColor: '#1251a3',
@@ -1324,6 +1617,7 @@ const styles = StyleSheet.create({
     borderRadius: 14,
     paddingVertical: 14,
     alignItems: 'center',
+    marginBottom: 14,
   },
   dropReportBtnText: {
     color: '#fff',

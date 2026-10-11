@@ -8,6 +8,7 @@ import ExploreScreen from '../screens/ExploreScreen';
 import AlertsScreen from '../screens/AlertsScreen';
 import CommunityScreen from '../screens/CommunityScreen';
 import ProfileStackNavigator from './ProfileStackNavigator';
+import ChooseUsernameModal from '../components/ChooseUsernameModal';
 
 const Tab = createBottomTabNavigator();
 
@@ -50,6 +51,7 @@ const tabStyles = StyleSheet.create({
 export default function AppNavigator() {
   return (
     <NavigationContainer>
+      <ChooseUsernameModal />
       <Tab.Navigator
         screenOptions={{
           headerShown: false,

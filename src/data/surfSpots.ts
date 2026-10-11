@@ -10,6 +10,19 @@ export type SurfHazard =
   | 'beach_patrol'
   | 'choppy';
 
+// Compact, per-metric source/freshness captions for the live-enriched spot
+// (see ExploreScreen's liveSurfSpots). Absent when a metric has no legitimate
+// live source this cycle — the field's own value is the neutral "—"/
+// 'unavailable' marker in that case, so callers don't need liveMeta to decide
+// what to render, only to optionally show *why*.
+export interface SurfSpotLiveMeta {
+  waveHeightCaption?: string;
+  waterTempCaption?: string;
+  windCaption?: string;
+  ripRiskCaption?: string;
+  swellCaption?: string;
+}
+
 export interface SurfSpot {
   id: string;
   name: string;
@@ -20,7 +33,9 @@ export interface SurfSpot {
   windDirection: string;
   waterTemp: string;
   tide: string;
-  tideDirection: 'rising' | 'falling' | 'high' | 'low';
+  // 'unavailable' — no legitimate NWS surf-zone tide reading this cycle.
+  // Never fabricated/guessed; see liveData.ts's chronological tide parser.
+  tideDirection: 'rising' | 'falling' | 'high' | 'low' | 'unavailable';
   crowdLevel: 'light' | 'moderate' | 'packed';
   rating: SurfRating;
   hazards: SurfHazard[];
@@ -28,7 +43,11 @@ export interface SurfSpot {
   lastUpdated: string;
   swellDirection: string;
   swellPeriod?: string;
-  ripCurrentRisk: 'low' | 'medium' | 'high';
+  // 'unavailable' — no legitimate NWS surf-zone forecast for this beach's
+  // mapped zone this cycle (never the offshore buoy, never a hard guess).
+  ripCurrentRisk: 'low' | 'medium' | 'high' | 'unavailable';
+  // Present only on live-enriched spots (see ExploreScreen.liveSurfSpots).
+  liveMeta?: SurfSpotLiveMeta;
 }
 
 export const HAZARD_META: Record<SurfHazard, { emoji: string; label: string; source: ReportSource }> = {

@@ -27,7 +27,7 @@ const isValidCoord = (lat: any, lng: any): boolean => {
 };
 
 function HikeMapView({ trails, userReports, onDropReport, focusTrailId, onFocusHandled, onRefresh, refreshing }: Props) {
-  const { user, sessionId } = useAuth();
+  const { user, sessionId, blockedUserIds } = useAuth();
   const { width } = useWindowDimensions();
   const [selectedTrail, setSelectedTrail] = useState<HikeTrail | null>(null);
   const slideAnim = useRef(new Animated.Value(0)).current;
@@ -45,7 +45,9 @@ function HikeMapView({ trails, userReports, onDropReport, focusTrailId, onFocusH
   }, []);
 
   const activeReports = userReports.filter(r =>
-    !isReportExpired(r) && isValidCoord(r.coordinate?.latitude, r.coordinate?.longitude)
+    !isReportExpired(r) &&
+    isValidCoord(r.coordinate?.latitude, r.coordinate?.longitude) &&
+    !(r.userId && blockedUserIds.has(r.userId))
   );
 
   useEffect(() => {
@@ -107,9 +109,6 @@ function HikeMapView({ trails, userReports, onDropReport, focusTrailId, onFocusH
       <TrailListScreen
         trails={trails}
         onSelectTrail={pushTrail}
-        hypeCounts={hypeCounts}
-        hypedTrails={hypedTrails}
-        onHype={handleHype}
         onRefresh={onRefresh}
         refreshing={refreshing}
       />

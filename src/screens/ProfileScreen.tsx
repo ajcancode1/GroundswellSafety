@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
   View,
   Text,
@@ -7,10 +7,13 @@ import {
   SafeAreaView,
   StatusBar,
   TouchableOpacity,
+  Linking,
+  Alert,
 } from 'react-native';
 import { colors } from '../theme/colors';
 import { ProfileNavigation, ProfileRoute } from '../types/navigation';
 import { useAuth } from '../context/AuthContext';
+import DeleteAccountModal from '../components/DeleteAccountModal';
 
 interface Props {
   navigation: ProfileNavigation;
@@ -20,40 +23,89 @@ interface MenuItem {
   icon: string;
   label: string;
   route: ProfileRoute | null;
+  // Non-navigation action (e.g. opening a mail composer). Takes priority over route.
+  action?: () => void;
+  // Set when the feature behind this row isn't implemented yet — the row
+  // renders visibly non-interactive instead of navigating anywhere.
+  disabledNote?: string;
 }
 
 const ACCOUNT_ITEMS: MenuItem[] = [
   { icon: '👤', label: 'Edit Profile', route: 'EditProfile' },
-  { icon: '🔔', label: 'Notification Settings', route: 'NotificationSettings' },
-  { icon: '📍', label: 'My Saved Spots', route: 'MySavedSpots' },
   { icon: '📋', label: 'My Reports', route: 'MyReports' },
+  { icon: '🚫', label: 'Blocked Users', route: 'BlockedUsers' },
 ];
 
-const ABOUT_ITEMS: MenuItem[] = [
-  { icon: 'ℹ️', label: 'About Groundswell', route: 'About' },
-  { icon: '📜', label: 'Terms of Service', route: 'TermsOfService' },
-  { icon: '🔒', label: 'Privacy Policy', route: 'PrivacyPolicy' },
-  { icon: '🐛', label: 'Report a Bug', route: null },
-];
+const SUPPORT_EMAIL = 'groundswellapp@gmail.com';
 
 export default function ProfileScreen({ navigation }: Props) {
-  const { user, signOut } = useAuth();
+  const { user, profile, signOut, deleteAccount } = useAuth();
+  const [deleteModalVisible, setDeleteModalVisible] = useState(false);
 
+  // This is the user's own private profile card — showing their own email
+  // (or an email-derived fallback name) here is fine; it's never shown to
+  // anyone else. Once they've chosen a public username it takes over here.
   const displayName = user
-    ? (user.email?.split('@')[0] ?? '@you')
+    ? (profile?.username ? `@${profile.username}` : (user.email?.split('@')[0] ?? '@you'))
     : '@guest';
 
+  async function handleReportBug() {
+    const subject = encodeURIComponent('Groundswell Bug Report');
+    const body = encodeURIComponent(
+      'What happened?\n\n\n' +
+      'What did you expect to happen?\n\n\n' +
+      'Which beach or trail was this at (if any)?\n\n\n' +
+      'Were you online or offline?\n\n',
+    );
+    const url = `mailto:${SUPPORT_EMAIL}?subject=${subject}&body=${body}`;
+    try {
+      const canOpen = await Linking.canOpenURL(url);
+      if (canOpen) {
+        await Linking.openURL(url);
+        return;
+      }
+    } catch (e) {
+      if (__DEV__) console.warn('[ProfileScreen] Failed to open mail composer', e);
+    }
+    // No mail app available (or Linking failed) — fall back to a native alert
+    // showing the address as plain text. RN doesn't guarantee Alert message
+    // text is selectable/copyable (that's OS- and version-dependent, not
+    // something RN controls), so this is just a readable fallback, not a
+    // promised copy affordance.
+    Alert.alert('Contact Support', `Email us at ${SUPPORT_EMAIL}`, [{ text: 'OK' }]);
+  }
+
+  const aboutItems: MenuItem[] = [
+    { icon: 'ℹ️', label: 'About Groundswell', route: 'About' },
+    { icon: '🛡️', label: 'Community Guidelines', route: 'CommunityGuidelines' },
+    { icon: '📜', label: 'Terms of Service', route: 'TermsOfService' },
+    { icon: '🔒', label: 'Privacy Policy', route: 'PrivacyPolicy' },
+    { icon: '🐛', label: 'Report a Bug', route: null, action: handleReportBug },
+  ];
+
   function renderMenuRow(item: MenuItem) {
+    const disabled = !item.route && !item.action;
     return (
       <TouchableOpacity
         key={item.label}
-        style={styles.menuRow}
-        activeOpacity={0.7}
-        onPress={() => item.route && navigation.navigate(item.route)}
+        style={[styles.menuRow, disabled && styles.menuRowDisabled]}
+        activeOpacity={disabled ? 1 : 0.7}
+        onPress={() => {
+          if (item.action) item.action();
+          else if (item.route) navigation.navigate(item.route);
+        }}
+        disabled={disabled}
+        accessibilityRole="button"
+        accessibilityLabel={item.disabledNote ? `${item.label}, ${item.disabledNote}` : item.label}
+        accessibilityState={{ disabled }}
       >
         <Text style={styles.menuIcon}>{item.icon}</Text>
-        <Text style={styles.menuLabel}>{item.label}</Text>
-        <Text style={styles.menuChevron}>›</Text>
+        <Text style={[styles.menuLabel, disabled && styles.menuLabelDisabled]}>{item.label}</Text>
+        {item.disabledNote ? (
+          <Text style={styles.menuDisabledNote}>{item.disabledNote}</Text>
+        ) : (
+          <Text style={styles.menuChevron}>›</Text>
+        )}
       </TouchableOpacity>
     );
   }
@@ -68,7 +120,7 @@ export default function ProfileScreen({ navigation }: Props) {
       >
         <View style={styles.avatarSection}>
           <View style={styles.avatar}>
-            <Text style={styles.avatarEmoji}>🏄</Text>
+            <Text style={styles.avatarEmoji}>🧭</Text>
           </View>
           <Text style={styles.username}>{displayName}</Text>
           {user ? (
@@ -83,23 +135,9 @@ export default function ProfileScreen({ navigation }: Props) {
           ) : (
             <Text style={styles.location}>Long Island, NY</Text>
           )}
-
-          <View style={styles.statsRow}>
-            <View style={styles.stat}>
-              <Text style={styles.statNum}>0</Text>
-              <Text style={styles.statLabel}>Reports</Text>
-            </View>
-            <View style={styles.statDivider} />
-            <View style={styles.stat}>
-              <Text style={styles.statNum}>0</Text>
-              <Text style={styles.statLabel}>Hypes Given</Text>
-            </View>
-            <View style={styles.statDivider} />
-            <View style={styles.stat}>
-              <Text style={styles.statNum}>0</Text>
-              <Text style={styles.statLabel}>Hypes Received</Text>
-            </View>
-          </View>
+          {/* Activity stats (Reports / Hypes Given / Hypes Received) are not
+              wired to a real query yet — removed rather than showing fake 0s.
+              See "My Reports" for the one real, per-user data view available today. */}
         </View>
 
         <View style={styles.section}>
@@ -109,13 +147,25 @@ export default function ProfileScreen({ navigation }: Props) {
 
         <View style={styles.section}>
           <Text style={styles.sectionTitle}>About</Text>
-          {ABOUT_ITEMS.map(renderMenuRow)}
+          {aboutItems.map(renderMenuRow)}
         </View>
 
         {user ? (
-          <TouchableOpacity style={styles.signOutBtn} onPress={signOut} activeOpacity={0.8}>
-            <Text style={styles.signOutText}>Sign Out</Text>
-          </TouchableOpacity>
+          <>
+            <TouchableOpacity style={styles.signOutBtn} onPress={signOut} activeOpacity={0.8}>
+              <Text style={styles.signOutText}>Sign Out</Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={styles.deleteAccountBtn}
+              onPress={() => setDeleteModalVisible(true)}
+              activeOpacity={0.8}
+              accessibilityRole="button"
+              accessibilityLabel="Delete account"
+              accessibilityHint="Opens a confirmation screen to permanently delete your account"
+            >
+              <Text style={styles.deleteAccountText}>Delete Account</Text>
+            </TouchableOpacity>
+          </>
         ) : (
           <TouchableOpacity
             style={styles.signInBtn}
@@ -129,6 +179,13 @@ export default function ProfileScreen({ navigation }: Props) {
         <Text style={styles.version}>Groundswell v1.0.0 · Long Island, NY</Text>
         <View style={{ height: 40 }} />
       </ScrollView>
+
+      <DeleteAccountModal
+        visible={deleteModalVisible}
+        onClose={() => setDeleteModalVisible(false)}
+        onConfirmDelete={deleteAccount}
+        onDeleted={() => setDeleteModalVisible(false)}
+      />
     </SafeAreaView>
   );
 }
@@ -260,6 +317,17 @@ const styles = StyleSheet.create({
     color: colors.textMuted,
     fontSize: 20,
   },
+  menuRowDisabled: {
+    opacity: 0.55,
+  },
+  menuLabelDisabled: {
+    color: colors.textMuted,
+  },
+  menuDisabledNote: {
+    color: colors.textMuted,
+    fontSize: 11,
+    fontFamily: 'DMSans_400Regular',
+  },
   signInBtn: {
     backgroundColor: colors.accent,
     borderRadius: 12,
@@ -285,6 +353,20 @@ const styles = StyleSheet.create({
     color: '#e03b2f',
     fontSize: 16,
     fontFamily: 'DMSans_700Bold',
+  },
+  deleteAccountBtn: {
+    backgroundColor: colors.backgroundCard,
+    borderRadius: 12,
+    paddingVertical: 14,
+    alignItems: 'center',
+    marginBottom: 20,
+    borderWidth: 1,
+    borderColor: '#c0392b',
+  },
+  deleteAccountText: {
+    color: '#e03b2f',
+    fontSize: 14,
+    fontFamily: 'DMSans_500Medium',
   },
   version: {
     color: colors.textMuted,

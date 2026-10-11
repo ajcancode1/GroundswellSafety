@@ -25,19 +25,19 @@ const SLIDES: Slide[] = [
     key: 's1',
     title: 'GROUNDSWELL',
     subtitle: 'Know Before You Go',
-    body: 'Real-time safety for Long Island surfers and hikers',
+    body: 'Current conditions and safety alerts for Long Island surfers and hikers',
   },
   {
     key: 's2',
     title: 'Community Powered 🤙',
     subtitle: '',
-    body: 'Drop reports, hype spots, and keep each other safe in real time',
+    body: 'Share reports and help the community stay informed',
   },
   {
     key: 's3',
     title: 'Your Local Outdoor Guide 🗺️',
     subtitle: '',
-    body: 'Live surf conditions, trail hazards, NOAA alerts and more',
+    body: 'Latest surf conditions, trail hazards, NOAA alerts and more',
   },
 ];
 
@@ -51,8 +51,15 @@ export default function OnboardingScreen({ onComplete }: Props) {
   const [currentIndex, setCurrentIndex] = useState(0);
 
   async function finish() {
-    await AsyncStorage.setItem(ONBOARDING_KEY, 'true');
-    onComplete();
+    try {
+      await AsyncStorage.setItem(ONBOARDING_KEY, 'true');
+    } catch (e) {
+      // If the flag can't be persisted, the user may see onboarding again next
+      // launch — but they must still be able to proceed into the app now.
+      if (__DEV__) console.warn('[OnboardingScreen] Failed to persist onboarding flag', e);
+    } finally {
+      onComplete();
+    }
   }
 
   function skip() {

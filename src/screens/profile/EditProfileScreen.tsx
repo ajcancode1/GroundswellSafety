@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   View,
   Text,
@@ -8,27 +8,73 @@ import {
   ScrollView,
   TouchableOpacity,
   StatusBar,
+  ActivityIndicator,
 } from 'react-native';
 import { colors } from '../../theme/colors';
 import { ProfileNavigation } from '../../types/navigation';
+import { useAuth } from '../../context/AuthContext';
+import { updateUsername } from '../../lib/supabaseService';
+import { USERNAME_MAX_LENGTH, USERNAME_MIN_LENGTH, validateUsername } from '../../lib/publicIdentity';
 
 interface Props {
   navigation: ProfileNavigation;
 }
 
-type EmojiChoice = '🏄' | '🥾' | '🤙';
-
-const EMOJI_OPTIONS: { emoji: EmojiChoice; label: string }[] = [
-  { emoji: '🏄', label: 'Surfer' },
-  { emoji: '🥾', label: 'Hiker' },
-  { emoji: '🤙', label: 'Both' },
-];
+type UsernameStatus = 'idle' | 'submitting' | 'success' | 'failure';
 
 export default function EditProfileScreen({ navigation }: Props) {
-  const [displayName, setDisplayName] = useState('');
-  const [location, setLocation] = useState('Long Island, NY');
-  const [bio, setBio] = useState('');
-  const [selectedEmoji, setSelectedEmoji] = useState<EmojiChoice>('🏄');
+  const { user, profile, profileLoading, refreshProfile } = useAuth();
+
+  const [username, setUsername] = useState('');
+  const [usernameStatus, setUsernameStatus] = useState<UsernameStatus>('idle');
+  const [usernameError, setUsernameError] = useState('');
+  const hasHydratedUsername = useRef(false);
+
+  // Prefill from the loaded profile exactly once — must not clobber
+  // whatever the user is actively typing on a later re-render (e.g. after
+  // refreshProfile() following a save).
+  useEffect(() => {
+    if (hasHydratedUsername.current) return;
+    if (!user || profileLoading) return;
+    setUsername(profile?.username ?? '');
+    hasHydratedUsername.current = true;
+  }, [user, profile, profileLoading]);
+
+  function handleUsernameChange(text: string) {
+    setUsername(text);
+    if (usernameStatus === 'success' || usernameStatus === 'failure') {
+      setUsernameStatus('idle');
+      setUsernameError('');
+    }
+  }
+
+  async function handleSaveUsername() {
+    if (!user || usernameStatus === 'submitting') return;
+
+    const validation = validateUsername(username);
+    if (!validation.valid) {
+      setUsernameError(validation.error ?? 'Invalid username.');
+      setUsernameStatus('failure');
+      return;
+    }
+
+    setUsernameStatus('submitting');
+    setUsernameError('');
+
+    const result = await updateUsername(user.id, username);
+    if (result.success) {
+      setUsername(result.username ?? username);
+      setUsernameStatus('success');
+      await refreshProfile();
+    } else {
+      // Username stays exactly as typed so the user can correct and retry.
+      setUsernameError(result.error ?? "Couldn't save your username. Please try again.");
+      setUsernameStatus('failure');
+    }
+  }
+
+  const usernameBusy = usernameStatus === 'submitting';
+  const canSaveUsername = !!user && !usernameBusy && !profileLoading && username.trim().length > 0;
 
   return (
     <SafeAreaView style={styles.safe}>
@@ -49,63 +95,65 @@ export default function EditProfileScreen({ navigation }: Props) {
       >
         <View style={styles.avatarRow}>
           <View style={styles.avatar}>
-            <Text style={styles.avatarEmoji}>{selectedEmoji}</Text>
+            <Text style={styles.avatarEmoji}>🧭</Text>
           </View>
         </View>
 
-        <Text style={styles.sectionLabel}>Profile Emoji</Text>
-        <View style={styles.emojiRow}>
-          {EMOJI_OPTIONS.map((opt) => (
+        <Text style={styles.sectionLabel}>Username</Text>
+        <Text style={styles.usernameHelper}>
+          Shown publicly on Community, Local Chat, and reports — {USERNAME_MIN_LENGTH}-{USERNAME_MAX_LENGTH} letters, numbers, or underscores.
+        </Text>
+
+        {!user ? (
+          <Text style={styles.signInNote}>Sign in to choose a public username.</Text>
+        ) : profileLoading ? (
+          <View style={styles.usernameLoadingRow}>
+            <ActivityIndicator size="small" color={colors.accent} />
+          </View>
+        ) : (
+          <>
+            <View style={[styles.usernameInputRow, usernameStatus === 'failure' && styles.inputError]}>
+              <Text style={styles.usernameAt}>@</Text>
+              <TextInput
+                style={styles.usernameInput}
+                value={username}
+                onChangeText={handleUsernameChange}
+                placeholder="yourname"
+                placeholderTextColor={colors.textMuted}
+                autoCapitalize="none"
+                autoCorrect={false}
+                maxLength={USERNAME_MAX_LENGTH}
+                editable={!usernameBusy}
+                returnKeyType="done"
+                onSubmitEditing={handleSaveUsername}
+                accessibilityLabel="Username"
+              />
+            </View>
+
+            {usernameStatus === 'failure' && usernameError ? (
+              <Text style={styles.fieldError}>{usernameError}</Text>
+            ) : null}
+            {usernameStatus === 'success' ? (
+              <Text style={styles.successText}>Username saved.</Text>
+            ) : null}
+
             <TouchableOpacity
-              key={opt.emoji}
-              style={[styles.emojiOption, selectedEmoji === opt.emoji && styles.emojiOptionActive]}
-              onPress={() => setSelectedEmoji(opt.emoji)}
-              activeOpacity={0.7}
+              style={[styles.usernameSaveBtn, !canSaveUsername && styles.saveBtnDisabled]}
+              onPress={handleSaveUsername}
+              disabled={!canSaveUsername}
+              activeOpacity={0.85}
+              accessibilityRole="button"
+              accessibilityLabel="Save username"
+              accessibilityState={{ disabled: !canSaveUsername, busy: usernameBusy }}
             >
-              <Text style={styles.emojiOptionEmoji}>{opt.emoji}</Text>
-              <Text style={[styles.emojiOptionLabel, selectedEmoji === opt.emoji && styles.emojiOptionLabelActive]}>
-                {opt.label}
-              </Text>
+              {usernameBusy ? (
+                <ActivityIndicator size="small" color="#fff" />
+              ) : (
+                <Text style={styles.saveBtnText}>Save Username</Text>
+              )}
             </TouchableOpacity>
-          ))}
-        </View>
-
-        <Text style={styles.sectionLabel}>Display Name</Text>
-        <TextInput
-          style={styles.input}
-          value={displayName}
-          onChangeText={setDisplayName}
-          placeholder="Your name"
-          placeholderTextColor={colors.textMuted}
-          returnKeyType="next"
-        />
-
-        <Text style={styles.sectionLabel}>Location</Text>
-        <TextInput
-          style={styles.input}
-          value={location}
-          onChangeText={setLocation}
-          placeholder="City, State"
-          placeholderTextColor={colors.textMuted}
-          returnKeyType="next"
-        />
-
-        <Text style={styles.sectionLabel}>Bio</Text>
-        <TextInput
-          style={[styles.input, styles.bioInput]}
-          value={bio}
-          onChangeText={setBio}
-          placeholder="Tell the crew about yourself…"
-          placeholderTextColor={colors.textMuted}
-          multiline
-          numberOfLines={4}
-          textAlignVertical="top"
-          returnKeyType="done"
-        />
-
-        <TouchableOpacity style={styles.saveBtn} activeOpacity={0.85}>
-          <Text style={styles.saveBtnText}>Save Changes</Text>
-        </TouchableOpacity>
+          </>
+        )}
 
         <View style={{ height: 40 }} />
       </ScrollView>
@@ -163,57 +211,73 @@ const styles = StyleSheet.create({
     marginBottom: 8,
     marginTop: 4,
   },
-  emojiRow: {
-    flexDirection: 'row',
-    gap: 10,
-    marginBottom: 20,
-  },
-  emojiOption: {
-    flex: 1,
-    alignItems: 'center',
-    paddingVertical: 14,
-    borderRadius: 12,
-    backgroundColor: colors.backgroundCard,
-    borderWidth: 1.5,
-    borderColor: colors.border,
-  },
-  emojiOptionActive: {
-    borderColor: colors.accent,
-    backgroundColor: colors.accentMuted,
-  },
-  emojiOptionEmoji: { fontSize: 26, marginBottom: 6 },
-  emojiOptionLabel: {
+  usernameHelper: {
     color: colors.textSecondary,
     fontSize: 12,
-    fontFamily: 'DMSans_500Medium',
+    fontFamily: 'DMSans_400Regular',
+    marginBottom: 10,
+    lineHeight: 17,
   },
-  emojiOptionLabelActive: { color: colors.accentLight },
-  input: {
+  signInNote: {
+    color: colors.textMuted,
+    fontSize: 13,
+    fontFamily: 'DMSans_400Regular',
+    marginBottom: 16,
+  },
+  usernameLoadingRow: {
+    paddingVertical: 12,
+    marginBottom: 16,
+  },
+  usernameInputRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
     backgroundColor: colors.backgroundCard,
     borderRadius: 10,
     borderWidth: 1,
     borderColor: colors.border,
+    paddingHorizontal: 14,
+  },
+  inputError: {
+    borderColor: '#e03b2f',
+  },
+  usernameAt: {
+    color: colors.textMuted,
+    fontSize: 15,
+    fontFamily: 'DMSans_700Bold',
+    marginRight: 2,
+  },
+  usernameInput: {
+    flex: 1,
     color: colors.text,
     fontSize: 15,
     fontFamily: 'DMSans_400Regular',
-    paddingHorizontal: 14,
     paddingVertical: 12,
-    marginBottom: 16,
   },
-  bioInput: {
-    height: 110,
-    paddingTop: 12,
+  fieldError: {
+    color: '#e03b2f',
+    fontSize: 12,
+    fontFamily: 'DMSans_400Regular',
+    marginTop: 6,
   },
-  saveBtn: {
+  successText: {
+    color: colors.accentLight,
+    fontSize: 12,
+    fontFamily: 'DMSans_500Medium',
+    marginTop: 6,
+  },
+  usernameSaveBtn: {
     backgroundColor: colors.accent,
-    borderRadius: 12,
-    paddingVertical: 16,
+    borderRadius: 10,
+    paddingVertical: 12,
     alignItems: 'center',
-    marginTop: 8,
+    marginTop: 12,
   },
   saveBtnText: {
     color: '#fff',
     fontSize: 16,
     fontFamily: 'DMSans_700Bold',
+  },
+  saveBtnDisabled: {
+    opacity: 0.45,
   },
 });

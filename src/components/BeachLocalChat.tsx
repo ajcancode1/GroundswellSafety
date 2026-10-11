@@ -16,10 +16,17 @@ import { colors } from '../theme/colors';
 import { useAuth } from '../context/AuthContext';
 import { getBeachChatMessages, sendBeachChatMessage, BeachChatMessage } from '../lib/supabaseService';
 import { formatElapsed } from '../lib/liveData';
+import ReportBlockMenu from './ReportBlockMenu';
+import { ANONYMOUS_PUBLIC_NAME, getSafePublicName } from '../lib/publicIdentity';
 
 interface BeachLocalChatProps {
   spotId: string;
   spotName: string;
+  // Optional label overrides so this same component/storage can present as
+  // trail-appropriate copy (e.g. "Trail Local Chat") without duplicating the
+  // implementation. Defaults preserve the original beach-hub wording exactly.
+  title?: string;
+  helperText?: string;
 }
 
 const MAX_MESSAGE_LENGTH = 180;
@@ -29,8 +36,13 @@ const PREVIEW_MESSAGE_COUNT = 2;
 
 type ChatStatus = 'loading' | 'ready' | 'error';
 
-export default function BeachLocalChat({ spotId, spotName }: BeachLocalChatProps) {
-  const { user } = useAuth();
+export default function BeachLocalChat({
+  spotId,
+  spotName,
+  title = 'Local Chat',
+  helperText = 'Share quick beach updates. Always follow lifeguards and posted signs.',
+}: BeachLocalChatProps) {
+  const { user, profile, blockedUserIds } = useAuth();
 
   const [messages, setMessages] = useState<BeachChatMessage[]>([]);
   const [status, setStatus] = useState<ChatStatus>('loading');
@@ -50,7 +62,8 @@ export default function BeachLocalChat({ spotId, spotName }: BeachLocalChatProps
     try {
       const data = await getBeachChatMessages(spotId, VISIBLE_MESSAGE_LIMIT);
       if (loadSeqRef.current !== seq) return; // a newer load (or beach switch) superseded this one
-      setMessages(data);
+      const visible = data.filter((m) => !m.user_id || !blockedUserIds.has(m.user_id));
+      setMessages(visible);
       setStatus('ready');
     } catch {
       // getBeachChatMessages already fails soft and resolves with [] — this is
@@ -59,7 +72,7 @@ export default function BeachLocalChat({ spotId, spotName }: BeachLocalChatProps
       setMessages([]);
       setStatus('error');
     }
-  }, [spotId]);
+  }, [spotId, blockedUserIds]);
 
   useEffect(() => {
     setMessages([]);
@@ -99,12 +112,18 @@ export default function BeachLocalChat({ spotId, spotName }: BeachLocalChatProps
 
     setSending(true);
     try {
+      // Only ever store a genuinely valid, sanitized username — never an
+      // email address and never the "Anonymous Local" fallback label itself.
+      // getSafePublicName() returns ANONYMOUS_PUBLIC_NAME for anything
+      // missing/invalid/email-shaped, so that specific result means "store
+      // null," not "store the label."
+      const safeName = getSafePublicName(profile?.username);
+      const displayName = safeName === ANONYMOUS_PUBLIC_NAME ? null : safeName;
+
       const result = await sendBeachChatMessage({
         spotId,
         message: trimmed,
-        // No profile/display-name system yet — keep MVP anonymous-friendly and
-        // avoid surfacing email on a public board. UI falls back to "Local".
-        displayName: null,
+        displayName,
         userId: user?.id ?? null,
       });
       if (result.success) {
@@ -131,14 +150,12 @@ export default function BeachLocalChat({ spotId, spotName }: BeachLocalChatProps
       {/* Compact hub preview — no input here, just a peek + entry point into the full chat. */}
       <View style={styles.previewSection}>
         <View style={styles.headerRow}>
-          <Text style={styles.title}>Local Chat</Text>
+          <Text style={styles.title}>{title}</Text>
           <TouchableOpacity onPress={openChat} style={styles.openBtn} activeOpacity={0.85}>
             <Text style={styles.openBtnText}>Open Chat</Text>
           </TouchableOpacity>
         </View>
-        <Text style={styles.helperText}>
-          Share quick beach updates. Always follow lifeguards and posted signs.
-        </Text>
+        <Text style={styles.helperText}>{helperText}</Text>
 
         {status === 'loading' && messages.length === 0 ? (
           <View style={styles.previewCenterBox}>
@@ -149,7 +166,7 @@ export default function BeachLocalChat({ spotId, spotName }: BeachLocalChatProps
         ) : (
           previewMessages.map((m) => (
             <View key={m.id} style={styles.previewMessageRow}>
-              <Text style={styles.previewMessageAuthor}>{m.display_name?.trim() || 'Local'}</Text>
+              <Text style={styles.previewMessageAuthor}>{getSafePublicName(m.display_name)}</Text>
               <Text style={styles.previewMessageText} numberOfLines={1}>{m.message}</Text>
             </View>
           ))
@@ -210,9 +227,17 @@ export default function BeachLocalChat({ spotId, spotName }: BeachLocalChatProps
                   <View key={m.id} style={styles.messageCard}>
                     <View style={styles.messageMetaRow}>
                       <Text style={styles.messageAuthor} numberOfLines={1}>
-                        {m.display_name?.trim() || 'Local'}
+                        {getSafePublicName(m.display_name)}
                       </Text>
-                      <Text style={styles.messageTime}>{formatElapsed(Date.parse(m.created_at) || null)}</Text>
+                      <View style={styles.messageMetaRight}>
+                        <Text style={styles.messageTime}>{formatElapsed(Date.parse(m.created_at) || null)}</Text>
+                        <ReportBlockMenu
+                          contentType="chat_message"
+                          contentId={m.id}
+                          authorUserId={m.user_id ?? null}
+                          isOwnContent={!!user?.id && m.user_id === user.id}
+                        />
+                      </View>
                     </View>
                     <Text style={styles.messageText}>{m.message}</Text>
                   </View>
@@ -395,6 +420,11 @@ const styles = StyleSheet.create({
     color: colors.textMuted,
     fontSize: 10,
     fontFamily: 'DMSans_400Regular',
+  },
+  messageMetaRight: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
   },
   messageText: {
     color: colors.text,

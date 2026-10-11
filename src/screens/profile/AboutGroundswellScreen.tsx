@@ -44,13 +44,15 @@ export default function AboutGroundswellScreen({ navigation }: Props) {
 
         <View style={styles.descCard}>
           <Text style={styles.descText}>
-            Groundswell is your go-to companion for Long Island's surf and hiking scene.
-            Get real-time surf reports, trail conditions, hazard alerts, and community-driven
-            spot updates — all in one place.
+            Groundswell helps people make more informed decisions before visiting Long Island
+            beaches and trails. It brings together official weather and hazard information,
+            clearly labeled condition estimates, and recent community reports in one place.
           </Text>
           <Text style={[styles.descText, { marginTop: 12 }]}>
-            Built for surfers, hikers, and outdoor enthusiasts who demand accurate, local
-            conditions before they head out.
+            Conditions can change quickly. Always check posted signs and follow guidance from
+            lifeguards, park staff, the National Weather Service, and local authorities.
+            Community reports are user-submitted and should be treated as supplemental
+            information, not official safety guidance.
           </Text>
         </View>
 
